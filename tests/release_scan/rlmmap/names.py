@@ -1,4 +1,4 @@
-"""Один вид ответов для CF и EDT, для индекса и живого чтения: различаются только пути, запись типов и служебные ключи."""
+"""Один вид ответов для CF и EDT, для индекса и живого чтения: различаются только пути и запись типов, служебные поля не в счёт."""
 
 from __future__ import annotations
 
@@ -12,39 +12,51 @@ TYPES = {
     "xs:boolean": "Boolean",
     "xs:dateTime": "Date",
     "DateTime": "Date",
+    "LabelDecoration": "Label",  # у декораций формы EDT пишет в виде элемента только это
+    "PictureDecoration": "Picture",
 }
-# Ключи о том, откуда взят ответ, а не о самой конфигурации.
-SERVICE = {
-    "_meta",
-    "source",
-    "hint",
-    "index_used",
-    "rank",
-    "id",
-    "source_module_id",
-    "extension_root",
-    "extension_path",
-    "line_text",
-    "context",
-    "partial",
-    "total_documents_scanned",
-    "scanned_files",
-    "score",
-    "elapsed_ms",
-    "path_kind",
-    "edge_exact",
-    "exact_rows",
-    "fallback_rows",
-    "exact_available",
-    "target_exact",
-    "target_key",
-    "to_key",
-    "case_sensitive",
-    "total_exact",
-    "declared",
-    "source_file",
-    "fallback_reason",
-}
+# Поля, одинаковые для CF и EDT, с индексом и без. Остальные не сверяются: новое поле бывает только с индексом или только
+# в одном из форматов, и это не ошибка. Нет здесь и служебных: откуда взят ответ, за сколько, с какой подсказкой.
+FIELDS = set(
+    """
+action adapted_registers addressing_attributes annotation attr_kind attr_name attr_synonym attr_type attribute_type
+attributes auto_record avg_proc_size based_on by_annotation by_extension_top by_kind by_object_top by_owner by_reason
+by_target call_kind call_line caller caller_is_export caller_name callers can_be_created_from can_create_from_here
+candidates_total catalog_complete catalog_errors category characteristic_type checked children client_managed
+client_ordinary code code_by_kind code_lines code_meta code_options code_partial code_registers code_total
+code_truncated code_usages columns command_parameter_type commands comment_lines common_attribute_content
+config_level_overrides content content_size content_truncated count custom_attributes custom_objects custom_procedures
+custom_regions data_path declared_by_kind declared_documents declared_registers declared_total declared_truncated
+default_list_form default_object_form defined_type_content definitions delegate depth detail details_truncated
+dimensions direction document document_journal_content dynamic_name edge_type element element_type empty_lines
+end_line enum_values_for_typed_refs erp_mechanisms error event event_subscription_source event_subscriptions exact
+exchange_plan_content excluded_rights exports exports_count expression ext_line ext_module_path extension_file
+extension_method extension_modules extension_name extension_purpose extension_roots_accounted extension_roots_total
+extensions_included external_connection failed_extension_files failed_extension_roots failed_files file
+filter_criterion_content filter_criterion_type flag_covered flags_available flow form_attribute_type form_event
+form_item form_main_table form_name form_query forms found from functional_option_content functional_options global
+granted_via group_by groups groups_returned groups_total handler handler_module handler_procedure handlers has_more
+header_comment header_truncated http_method interval is_custom is_export is_extension is_folder is_postable issues
+item_code item_name item_synonym items key kind kind_filter_applied kinds_unavailable launches level line
+linked_object loc location main main_table manager manager_calls manager_tables match matched_objects matched_refs
+matched_sets matched_types matched_via max_nesting member meta metadata method_missing method_name methods
+modifications module_calls module_name module_path module_type modules modules_analyzed modules_scanned name namespace
+not_checked object object_name object_type objects_returned offset operations orphan_methods outline overrides owner
+owner_ref params path posting predefined predefined_characteristic_type predefined_items prefix_source prefixes_used
+presentation presentation_source print_forms privileged procedure procedure_name procedures procedures_count
+properties query query_text raw_content read_status_complete reason ref ref_kind ref_object references region regions
+register register_movements register_records registers related_scheduled_jobs resolved resources restart_on_failure
+results return_type return_values_reuse returned right_names rights rights_by_object role_name role_rights roles root
+root_url runtime_filtered scanned_extension_files scope sections server server_call set skipped_live source_count
+source_kind source_name source_path source_root source_type source_type_sets source_types standard_objects status
+structure subscriptions subsystem_content subsystems subsystems_found summary synonym tables tabular_sections target
+target_hint target_method target_method_line target_owner template template_query template_type templates text
+text_preview to total total_extensions total_lines total_main total_objects total_procedures total_writers totals tree
+triggers truncated truncated_targets ts_name type types undeclared_code_registers unique_extensions unique_methods
+unique_object_methods unique_objects universal unknown unknown_receiver unqualified unresolved usages use used_in
+used_in_suffix value_methods value_type values via visited with_text writers xml_options xml_total
+""".split()
+)
 
 
 def path(p: str) -> str:
@@ -52,7 +64,11 @@ def path(p: str) -> str:
     p = p.replace("/Ext/Form/", "/").replace("/Ext/", "/")
     p = re.sub(r"(^|/)(\w+)/\2\.mdo$", r"\1\2.xml", p)
     return (
-        p.replace("Form.form", "Form.xml").replace("Rights.rights", "Rights.xml").replace("Content.xml", "").rstrip("/")
+        p.replace("Form.form", "Form.xml")
+        .replace("Rights.rights", "Rights.xml")
+        .replace("Template.dcs", "Template.xml")
+        .replace("Content.xml", "")
+        .rstrip("/")
     )
 
 
@@ -73,9 +89,8 @@ def value(v: Any) -> Any:
         return {
             re.sub(r"^cfg:", "", k): value(x)
             for k, x in v.items()
-            if k not in SERVICE
+            if (k in FIELDS or not re.fullmatch(r"[a-z_][a-z0-9_]*", k))  # иначе ключ - сами данные: имя объекта
             and not (k == "line" and _xml_line(v))
-            and k != "lines"
             and not (k in ("path", "file") and _xml_line(v))
         }
     if isinstance(v, list):

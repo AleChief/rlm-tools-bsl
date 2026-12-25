@@ -45,11 +45,11 @@
     "checks": [
       "module.Bots/*.поиск",
       "module.IntegrationServices/*.поиск",
-      "module.Sequences/*.поиск",
-      "same.edt.analyze_object.*",
-      "same.cf-live.get_object_full_structure.*"
+      "module.Sequences/*.поиск"
     ],
     "causes": [
+      "format-analyze_object.templates",
+      "index-get_object_full_structure.templates",
       "fact-predefined",
       "object-missing"
     ]
@@ -83,11 +83,11 @@
     "url": "https://github.com/Dach-Coin/rlm-tools-bsl/issues/114",
     "title": "parse_form, find_predefined, find_http_services, find_xdto_packages: проект EDT и выгрузка Конфигуратора дают разные ответы",
     "causes": [
-      "format-parse_form",
-      "format-find_predefined",
-      "format-get_object_full_structure",
-      "format-find_http_services",
-      "format-find_xdto_packages"
+      "format-parse_form.events",
+      "format-find_predefined.code",
+      "format-get_object_full_structure.code",
+      "format-find_http_services.method",
+      "format-find_xdto_packages.types"
     ]
   },
   {

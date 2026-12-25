@@ -66,6 +66,9 @@ def blind(c: dict[str, Any]) -> bool:
 def build(
     lab: Lab, static: dict[str, Any], version: str, version_line: str, python: str, seconds: float
 ) -> dict[str, Any]:
+    # Верный отказ принимает своя проверка: она проходит. Остальные отказы сравниваются с ответами прошлой версии.
+    right = {f"{c['stand']} {c['call']['code']}" for c in lab.checks if c["status"] == "pass" and "stand" in c}
+    refused = {k: a.raw.lstrip("!").split("\n")[0][:200] for k, a in lab.calls.items() if a.error and k not in right}
     seen: dict[str, int] = {}
     for c in lab.checks:
         n = seen[c["id"]] = seen.get(c["id"], 0) + 1
@@ -97,8 +100,11 @@ def build(
         },
         "static": static,
         "used": {n: sorted(p for t, p in lab.used if t == n) for n in sorted({t for t, _ in lab.used})},
+        "bare": {n: sorted(p for t, p in lab.bare if t == n) for n in sorted({t for t, _ in lab.bare})},
         "checks": sorted(lab.checks, key=lambda c: c["id"]),
         "answers": lab.snap,
+        "answered": sorted(k for k, a in lab.calls.items() if not a.error and a.v not in ([], {}, "", None)),
+        "refused": refused,
     }
 
 
@@ -164,6 +170,11 @@ def confirm(rep: dict[str, Any], again: dict[str, Any], base: dict[str, Any] | N
         same_schema(rep["schema"], again["schema"], base["schema"])
     rep["schema"] = {**again["schema"], **rep["schema"]}  # tools/list мог не ответить один раз
     rep["answers"] = {**again["answers"], **rep["answers"]}
+    rep["answered"] = sorted({*rep.get("answered", ()), *again.get("answered", ())})
+    rep["refused"] = {k: x for k, x in rep.get("refused", {}).items() if k in again.get("refused", ())}
+    for k in ("used", "bare"):
+        x, y = rep.get(k, {}), again.get(k, {})
+        rep[k] = {t: sorted({*x.get(t, ()), *y.get(t, ())}) for t in sorted({*x, *y})}
     for key, a in rep["answers"].items():
         both = [f for f in (a.get("fields"), again["answers"].get(key, {}).get("fields")) if f is not None]
         a["fields"] = sorted(set().union(*both)) if both else None
@@ -227,12 +238,15 @@ def lost_fields(old: dict[str, Any], new: dict[str, Any]) -> list[dict[str, str]
 def schema_changes(a: dict[str, Any], b: dict[str, Any]) -> list[dict[str, Any]]:
     """Чем отличаются инструменты и параметры. bad - вызов, который работал раньше, может перестать работать.
 
-    Подпись помощника - текст, и имя параметра в ней бывает неверным: вызов с ним не проходил ни разу. Исправленная
-    подпись ничего не ломает, поэтому для помощников важно, какие имена сработали в прошлой версии (a["used"])."""
+    Подпись помощника - текст, и исправленная подпись ничего не ломает. Поэтому для помощников важно, что подтвердили
+    вызовы: параметр перестали принимать, если с ним (used) или без него (bare) раньше получалось, а теперь ни разу."""
     old, new, schema = a["schema"], b["schema"], []
     for t in sorted(set(old) | set(new)):
         x, y = old.get(t), new.get(t)
         worked = None if t.startswith("rlm_") else a.get("used", {}).get(t)
+        hurt = lambda key, p, t=t, w=worked: (  # noqa: E731
+            w is None or p in a.get(key, {}).get(t, ()) and p not in b.get(key, {}).get(t, ())
+        )
         if not x or not y:
             schema.append({"tool": t, "what": "новый инструмент" if y else "инструмент убран", "bad": not y})
             continue
@@ -246,7 +260,7 @@ def schema_changes(a: dict[str, Any], b: dict[str, Any]) -> list[dict[str, Any]]
                         "what": "новый параметр" if n else "параметр убран",
                         "bad": (worked is None or p in worked)
                         if not n
-                        else p in y["required"] and p not in (worked or ()),
+                        else p in y["required"] and p not in {*(worked or ()), *b.get("bare", {}).get(t, ())},
                     }
                 )
             else:
@@ -259,7 +273,7 @@ def schema_changes(a: dict[str, Any], b: dict[str, Any]) -> list[dict[str, Any]]
                                 "tool": t,
                                 "param": p,
                                 "what": what,
-                                "bad": key == "type" or bool(lost),
+                                "bad": key == "type" and hurt("used", p) or bool(lost),
                                 "old": m[key],
                                 "new": n[key],
                             }
@@ -271,7 +285,7 @@ def schema_changes(a: dict[str, Any], b: dict[str, Any]) -> list[dict[str, Any]]
                         "tool": t,
                         "param": p,
                         "what": "стал обязательным" if p in y["required"] else "больше не обязателен",
-                        "bad": p in y["required"],
+                        "bad": p in y["required"] and hurt("bare", p),
                     }
                 )
         if x["description"] != y["description"]:
@@ -327,6 +341,14 @@ def compare(new: dict[str, Any], old: dict[str, Any]) -> dict[str, Any]:
         and c.get("tool") not in whole
         and (c.get("tool"), c.get("param")) not in changed
     ]
+    seen = {f"{c['stand']} {c['call']['code']}" for c in (b[i] for i in out["regressed"]) if "stand" in c}
+    broken = {s["tool"] for s in schema if s["bad"]}
+    refused = [
+        {"id": f"call.{k}", "tool": t, "what": x}
+        for k, x in new.get("refused", {}).items()
+        if k in old.get("answered", ()) and k not in seen
+        if (t := k.split(" ")[1].partition("(")[0]) not in broken
+    ]
     answers = []
     for key in sorted(set(old["answers"]) & set(new["answers"])):
         x, y = old["answers"][key], new["answers"][key]
@@ -342,7 +364,7 @@ def compare(new: dict[str, Any], old: dict[str, Any]) -> dict[str, Any]:
                 "delta": delta(x["answer"], y["answer"]),
             }
         )
-    out.update(schema=schema, vanished=vanished, fields=lost_fields(old, new), answers=answers)
+    out.update(schema=schema, vanished=vanished, refused=refused, fields=lost_fields(old, new), answers=answers)
     return out
 
 
@@ -394,17 +416,18 @@ def summary(rep: dict[str, Any], diff: dict[str, Any] | None) -> str:
             tools[k] = tools.get(k, 0) + 1
         for k, v in sorted(tools.items(), key=lambda x: -x[1]):
             lines.append(f"  отвалилось  {k}: {v}")
+    said = lambda i: next((x.strip()[:200] for x in by.get(i, {}).get("actual", "").splitlines() if x.strip()), "")  # noqa: E731
     for i in verdict["down"]:
-        lines.append(f"  сервер упал  {by[i]['title']}. {by[i].get('note', '')}".rstrip())
+        lines.append(f"  сервер упал  {i}: {said(i) or 'причина не названа'}. {by[i].get('note', '')}".rstrip())
         lines += [f"    {x}" for x in by[i].get("actual", "")[-600:].splitlines()[-8:]]
-    other = [(i, why) for i, why in verdict["stops"].items() if not diff or i not in diff["regressed"]]
-    if other:
+    if verdict["stops"]:
         lines.append(
-            f"Кроме того, выпуск останавливают: {len(other)}. Если изменение намеренное, впишите id в accepted_changes.json."
+            f"Выпуск останавливают: {len(verdict['stops'])}. Если изменение намеренное, впишите id в accepted_changes.json."
         )
-        lines += [f"  {i}: {why}" for i, why in other[:20]] + (
-            [f"  и ещё {len(other) - 20}, все в report.json"] if len(other) > 20 else []
-        )
+        lines += [
+            f"  {i}: {why}" + (f". Получено: {said(i)}" if said(i) and said(i) not in why else "")
+            for i, why in verdict["stops"].items()
+        ]
     lines += [f"Принято намеренно  {i}: {why}" for i, why in verdict["accepted"].items()]
     flaky = [c["id"] for c in rep["checks"] if c.get("flaky")]
     if flaky:

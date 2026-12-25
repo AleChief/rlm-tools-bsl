@@ -10,9 +10,11 @@ from typing import Any
 
 from . import bsltext, model as m, names
 from .effects import BASE, CALLS, COMMON, DOC_MODULE, EFFECTS, BY_OBJECT, INDEX_ONLY, ORDERS, PRICES, USES
-from .lab import Answer, Lab
-from .rows import EXT_FILES, FILES, known_names, line_of, owner
+from .flaws import FLAWS, mend
+from .lab import Answer, Lab, code
+from .rows import EXT_FILES, FILES, line_of, owner
 from .server import Down, Server
+from .sweep import known_names
 from .units import NEEDS_OTHER
 from .whole import whole
 
@@ -391,7 +393,13 @@ def calls(lab: Lab) -> None:
         for target, (hint, want) in truth.items():
             for h in {"", hint}:
                 a = lab.call("find_callers_context", {"proc_name": target, "module_hint": h}, stand)
-                got = {(c["file"], c["caller_name"], c["line"]) for c in (a.v or {}).get("callers", [])}
+                got = {
+                    (c["file"], c["caller_name"], c["line"])
+                    for c in (a.v or {}).get("callers", [])
+                    if c.get("call_kind", "call") in ("call", "background")  # остальное - привязки: форма, перехват
+                    # у параметра с именем модуля строки либо нет, либо она помечена неточной
+                    and (c["caller_name"] != "ОдноимённыйПараметр" or c.get("edge_exact") is not False)
+                }
                 lost, extra = want - got, got - want
                 soft = stand == "cf-live" and lost == {(USES, "ВФоне", 22)}
                 tag = f"{stand}.{target}" + (".с подсказкой" if h else "")
@@ -435,7 +443,7 @@ def calls(lab: Lab) -> None:
                 a,
                 tool="find_call_hierarchy",
                 param="include_triggers",
-                cause="format-parse_form",
+                cause="format-parse_form.events",
                 expected="одно событие формы: ЗаказПокупателя, ФормаДокумента",
             )
     a = lab.call("find_callers", {"proc_name": "ОкруглитьСумму", "module_hint": "НетТакогоМодуля"})
@@ -455,7 +463,8 @@ def calls(lab: Lab) -> None:
     lab.add(
         "calls.hint.folder",
         "Подсказка «CommonModules/Цены» понята или отвергнута",
-        rows(a) == rows(b) != [] or "module_hint" in str((a.v or {}).get("_meta", {}).get("hint", "")),
+        rows(a) == rows(b) != []
+        or "module_hint" in (a.text if a.error else str((a.v or {}).get("_meta", {}).get("hint", ""))),
         tool="find_callers_context",
         param="module_hint",
         cause="hint-lost",
@@ -875,28 +884,22 @@ def _admits(v: Any) -> bool:
     )
 
 
+def same_calls() -> dict[str, tuple[str, dict[str, Any]]]:
+    """Вызовы, которые сверяются между стендами. Ключ - сам вызов, поэтому имя проверки у каждого своё."""
+    todo = [*BASE.items(), *PROFILE]
+    skip = ("no_live", "limit", "offset", "max_files", "max_results", "details_limit")
+    todo += [(e.tool, {**e.rest, e.param: e.value}) for e in EFFECTS if e.param not in skip]
+    return {code(t, dict(sorted(args.items()))): (t, args) for t, args in todo if t not in FILE_TOOLS | {"git_search"}}
+
+
 def parity(lab: Lab) -> None:
     """Тот же вопрос к проекту EDT и к конфигурации без индекса должен дать тот же ответ."""
-    todo = (
-        [(t, a) for t, a in BASE.items() if t not in FILE_TOOLS | {"git_search"}]
-        + PROFILE
-        + [
-            (e.tool, {**e.rest, e.param: e.value})
-            for e in EFFECTS
-            if e.tool not in FILE_TOOLS | {"git_search"}
-            and e.param not in ("no_live", "limit", "offset", "max_files", "max_results", "details_limit")
-        ]
-    )
-    done = set()
-    for t, args in todo:
-        key = f"{t} {sorted(args.items(), key=str)}"
-        if key in done or not lab.has(t):
+    for call, (t, args) in same_calls().items():
+        if not lab.has(t):
             continue
-        done.add(key)
         a = lab.call(t, args)
         if a.error:
             continue
-        tag = ", ".join(str(v) for v in args.values())[:60] or "без параметров"
         for stand, title, kind in (("edt", "проект EDT", "format"), ("cf-live", "без индекса", "index")):
             if (
                 stand not in lab.stands
@@ -905,12 +908,13 @@ def parity(lab: Lab) -> None:
             ):
                 continue
             b = lab.call(t, to_edt(args) if stand == "edt" else args, stand)
-            d = ["отказ: " + b.raw[:300]] if b.error else names.delta(names.value(a.v), names.value(b.v))
+            (x, one), (y, two) = mend("cf", t, a.v), mend(stand, t, b.v, a.v)
+            d = ["отказ: " + b.raw[:300]] if b.error else names.delta(names.value(x), names.value(y))
             if d and stand == "cf-live" and _admits(b.v):  # ответ сам предупреждает, что без индекса он неполон
                 continue
             lab.add(
-                f"same.{stand}.{t}.{tag}",
-                f"{t}({tag}): {title} - тот же ответ",
+                f"same.{stand}.{call}",
+                f"{call}: {title} - тот же ответ",
                 not d,
                 tool=t,
                 param=next(iter(args), None),
@@ -921,6 +925,19 @@ def parity(lab: Lab) -> None:
                 expected="ответ по выгрузке Конфигуратора с индексом: " + a.raw[:500],
                 actual="\n".join(d),
             )
+            for f in (f for f in FLAWS if (f.pair, f.tool) == (stand, t)):
+                lab.add(
+                    f"same.{stand}.{call}.{f.name}",
+                    f"{call}: {title} - {f.title}",
+                    None if b.error else f.name not in one | two,
+                    tool=t,
+                    param=next(iter(args), None),
+                    area=kind,
+                    sev="major" if kind == "format" else "minor",
+                    cause=f"{kind}-{t}.{f.name}",
+                    call=a if "cf" in f.at else b,
+                    expected=f.title,
+                )
 
 
 def silent(lab: Lab) -> None:
@@ -981,7 +998,7 @@ def text(lab: Lab) -> None:
             lab.add(
                 f"text.git.{word}",
                 f"git_search: «{word}» - все строки",
-                got == rows,
+                got == rows and not a.error,
                 tool="git_search",
                 param="pattern",
                 cause="grep-wrong",
@@ -995,7 +1012,7 @@ def text(lab: Lab) -> None:
         lab.add(
             f"text.safe.{word}",
             f"safe_grep: «{word}» - все строки",
-            got == want or (a.v or {}).get("truncated"),
+            got == want and not a.error,  # модулей меньше 100, обрезать нечего
             tool="safe_grep",
             param="pattern",
             cause="grep-wrong",

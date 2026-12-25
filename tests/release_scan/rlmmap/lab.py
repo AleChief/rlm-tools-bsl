@@ -135,7 +135,8 @@ class Lab:
         self.calls: dict[str, Answer] = {}
         self.count = 0
         self.snap: dict[str, dict[str, Any]] = {}
-        self.used: dict[tuple[str, str], int] = {}
+        self.used: dict[tuple[str, str], int] = {}  # параметр передан в удачном вызове
+        self.bare: set[tuple[str, str]] = set()  # удачный вызов обошёлся без него
         self.crashes: list[Answer] = []
         self.lock = threading.Lock()
         self.fallen: list[str] = []  # процессы, которые упали или зависли
@@ -224,6 +225,7 @@ class Lab:
             if not a.error:
                 for p in args:
                     self.used[tool, p] = self.used.get((tool, p), 0) + 1
+                self.bare |= {(tool, p) for p in self.schema.get(tool, {}).get("params", ()) if p not in args}
             elif re.match(INNER, a.raw):
                 self.crashes.append(a)
         if keep and key not in self.snap:

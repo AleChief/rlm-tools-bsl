@@ -47,12 +47,12 @@ def published(below: str | None = None, same: bool = False) -> str:
     """Последний выпуск на PyPI; below - строго раньше этой версии.
 
     same: годится и сама эта версия. Номер в исходниках между выпусками совпадает с последним выпуском, с ним сборку
-    и сравнивают, а выпуска, который ещё готовится, на PyPI нет."""
+    и сравнивают. Задаче выпуска это не подходит: повторённая после публикации, она сравнила бы выпуск с самим собой."""
     try:
-        files = json.loads(fetch(PYPI))["releases"]
-    except (ValueError, KeyError) as exc:
-        raise Unavailable(f"PyPI ответил не тем, что ожидалось: {exc}") from exc
-    ready = [v for v, f in files.items() if re.fullmatch(r"\d+\.\d+\.\d+", v) and any(not x.get("yanked") for x in f)]
+        files = json.loads(fetch(PYPI))["releases"].items()
+        ready = [v for v, f in files if re.fullmatch(r"\d+\.\d+\.\d+", v) and any(not x.get("yanked") for x in f)]
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise Unavailable(f"PyPI ответил не тем, что ожидалось: {type(exc).__name__} {exc}") from exc
     ready = [v for v in ready if below is None or vkey(v) < vkey(below) or same and vkey(v) == vkey(below)]
     if not ready:
         raise Unavailable("На PyPI нет подходящего выпуска.")
@@ -104,8 +104,8 @@ def source(version: str, cache: Path) -> Path | None:
                     p = part / rel
                     p.parent.mkdir(parents=True, exist_ok=True)
                     p.write_bytes(tar.extractfile(m).read())  # type: ignore[union-attr]
+        part.rename(dest)
     except (Unavailable, OSError, EOFError, tarfile.TarError, zlib.error) as exc:
         print(f"  исходники {version} не скачались, на карте не будет колонки «Код»: {exc}")
         return None
-    part.rename(dest)
     return dest

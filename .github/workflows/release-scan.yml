@@ -40,7 +40,7 @@ jobs:
         run: |
           args=(--out scan)
           if [ "$SOURCE" = true ]; then
-            args+=(--source .)
+            args+=(--source . --publish)
           elif [ -n "$RELEASE" ]; then
             args+=(--release "$RELEASE")
           fi

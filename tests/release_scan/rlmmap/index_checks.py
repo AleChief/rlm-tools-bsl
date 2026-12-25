@@ -15,7 +15,8 @@ from .lab import Lab, hide
 from .server import Down, clean_env, command, program, remove
 from .stands import commit, git, lay, write
 
-SKIP_COLS = {"id", "mtime", "size", "built_at"}
+SKIP_COLS = {"id", "mtime", "size"}
+NAMES = {"modules": ("rel_path",), "methods": ("module_id", "name", "line")}  # чего хватает, чтобы узнать строку
 TABLES_RU = {
     "modules": "модули",
     "methods": "методы",
@@ -247,35 +248,38 @@ CASES = [
 
 
 def dump(db: Path) -> dict[str, list[str]]:
-    """Содержимое индекса без номеров строк базы: вместо номеров модулей и методов стоят их пути и имена."""
+    """Содержимое индекса без времени и номеров строк базы: вместо ссылки на строку другой таблицы стоит она сама.
+
+    Ссылка узнаётся по REFERENCES в схеме или по имени столбца (method_id - строка methods), время - по имени на _at."""
     c = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     try:
-        mods = dict(c.execute("select id, rel_path from modules"))
-        meths = {
-            i: f"{mods.get(x)}::{n}:{line}"
-            for i, x, n, line in c.execute("select id, module_id, name, line from methods")
-        }
-        out: dict[str, list[str]] = {}
-        for (t,) in c.execute(
-            "select name from sqlite_master where type='table' and name not like 'sqlite_%' and name not like '%fts%' order by name"
-        ).fetchall():
+        sql = "select name from sqlite_master where type='table' and name not like 'sqlite_%' and name not like '%fts%'"
+        names, data, refs = sorted(t for (t,) in c.execute(sql)), {}, {}
+        for t in names:
             cur = c.execute(f'select * from "{t}"')
             cols = [d[0] for d in cur.description]
-            rows = []
-            for r in cur:
-                x: dict[str, Any] = {k: v for k, v in zip(cols, r) if k not in SKIP_COLS}
-                for k in ("module_id", "source_module_id"):
-                    if k in x:
-                        x[k] = mods.get(x[k], x[k])
-                if "caller_id" in x:
-                    x["caller_id"] = meths.get(x["caller_id"], x["caller_id"])
-                rows.append(json.dumps(x, ensure_ascii=False, sort_keys=True))
-            out[t] = sorted(rows)
-        keep = ("config_name", "config_version", "config_format", "builder_version")
-        out["index_meta"] = [r for r in out.get("index_meta", []) if json.loads(r).get("key") in keep]
-        return out
+            data[t] = [dict(zip(cols, r)) for r in cur]
+            refs[t] = {k: x for k in cols for x in names if f"_{k}".endswith(f"_{x.removesuffix('s')}_id")}
+            refs[t] |= {r[3]: r[2] for r in c.execute(f'pragma foreign_key_list("{t}")')}
     finally:
         c.close()
+    rows = {t: {x["id"]: x for x in data[t] if "id" in x} for t in names}
+
+    def plain(t: str, row: dict[str, Any], only: tuple[str, ...] = ()) -> dict[str, Any]:
+        return {
+            k: label(refs[t][k], v) if k in refs[t] else v
+            for k, v in row.items()
+            if k not in SKIP_COLS and not k.endswith("_at") and (k in only or not only)
+        }
+
+    def label(t: str, key: Any) -> Any:
+        row = rows.get(t, {}).get(key)
+        return "::".join(map(str, plain(t, row, NAMES.get(t, ())).values())) if row else key
+
+    out = {t: sorted(json.dumps(plain(t, x), ensure_ascii=False, sort_keys=True) for x in data[t]) for t in names}
+    keep = ("config_name", "config_version", "config_format", "builder_version")
+    out["index_meta"] = [r for r in out.get("index_meta", []) if json.loads(r).get("key") in keep]
+    return out
 
 
 def database(home: Path) -> Path:

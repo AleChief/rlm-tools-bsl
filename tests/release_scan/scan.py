@@ -162,6 +162,7 @@ def stops(rep: dict, base: dict | None, diff: dict | None, accept: list[dict]) -
         found += [(f["id"], "больше нет ни в одном ответе") for f in diff["fields"]]
         if not down:  # после падения не выполнилось почти всё, причина уже названа
             found += [(c["id"], "проверка раньше проходила, а теперь не выполнилась") for c in diff["vanished"]]
+            found += [(c["id"], f"раньше отвечал, а теперь отказ: {c['what']}") for c in diff["refused"]]
     why: dict[str, str] = {}
     for i, text in found:
         why[i] = f"{why[i]}; {text}" if i in why else text
@@ -176,7 +177,9 @@ def previous(args: argparse.Namespace, number: str) -> dict:
     """Отчёт версии, с которой сравниваем."""
     if args.baseline and args.baseline.endswith(".json"):
         return json.loads(Path(args.baseline).read_text(encoding="utf-8"))
-    prev = (args.baseline or "").lstrip("v") or release.published(number or None, same=bool(args.source))
+    prev = (args.baseline or "").lstrip("v") or release.published(
+        number or None, same=bool(args.source and not args.publish)
+    )
     return by_version(prev, args)
 
 
@@ -196,6 +199,9 @@ def main() -> int:
         "--baseline",
         metavar="X.Y.Z|report.json|no",
         help="с чем сравнить; по умолчанию предыдущий выпуск, no - не сравнивать",
+    )
+    ap.add_argument(
+        "--publish", action="store_true", help="сборка готовится к выпуску: сравнить с меньшим номером версии"
     )
     ap.add_argument("--out", type=Path, default=HERE / "results", help="папка отчётов")
     ap.add_argument("--cache", type=Path, default=HERE / "cache", help="папка окружений и скачанных исходников")

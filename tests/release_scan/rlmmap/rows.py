@@ -15,7 +15,8 @@ from pathlib import PurePosixPath
 from typing import Any, Callable
 
 from . import bsltext, model as m, names
-from .lab import Answer, Lab
+from .lab import Answer
+from .stands import edt_files
 
 FILES = m.dump_files()
 EXT_FILES = {"../ext/" + p: t for p, t in m.extension_files().items()}
@@ -25,6 +26,12 @@ OBJECTS = {  # (каталог вида, имя)
     (a, b.removesuffix(".xml")) for path in FILES | EXT_FILES for a, b in pairwise(path.split("/")) if a in FOLDERS
 }
 MODEL = {(m.KINDS[o.kind].folder, o.name): o for o in m.OBJECTS}
+_CF = {names.path(p): p for p in [*EXT_FILES, *FILES]}
+EDT = {  # путь в ответах по проекту EDT → текст
+    ("" if k.startswith("Demo/") else "../../ext/src/") + k.partition("/src/")[2]: v.decode("utf-8", "replace")
+    for k, v in edt_files().items()
+    if "/src/" in k
+}
 
 
 def line_of(path: Any, number: Any) -> str:
@@ -40,6 +47,24 @@ def owner(path: str) -> tuple[str, str, str | None]:
         return "Configuration", "", None
     form = p[3] if p[2:3] == ["Forms"] else (p[1] if p[0] == "CommonForms" else None)
     return p[0], p[1].removesuffix(".xml"), form
+
+
+def as_cf(v: Any, target: str = "") -> Any:
+    """Ответ по проекту EDT, как если бы его дала выгрузка: пути её, а номера строк в описателях сверены здесь."""
+    if isinstance(v, list):
+        return [as_cf(x, target) for x in v]
+    if isinstance(v, dict):
+        out = {k: as_cf(x, target) for k, x in v.items()}
+        path = next((x for x in v.values() if isinstance(x, str) and x.endswith((".mdo", ".form", ".rights"))), None)
+        if path and isinstance(v.get("line"), int):
+            line = [*EDT.get(path, "").split("\n"), ""][v["line"] - 1 : v["line"]]
+            out["line"] = None if line and str(v.get("to") or target).split(".")[-1] in line[0] else "не та"
+        if v.get("owner_ref") and str(v.get("file")).endswith(".mdo"):  # в EDT макет описан в файле объекта
+            out["file"] = out["file"].removesuffix(".xml") + f"/Templates/{v.get('name')}.xml"
+        return out
+    if isinstance(v, str) and re.fullmatch(r"[^\s:*]+/[^\s:*]+\.(bsl|xml|mdo|form|rights|dcs)", v):
+        return _CF.get(names.path(v), v) if v in EDT else "нет/" + v
+    return v
 
 
 # ─────────────────────────── что известно о каждом имени ─────────────────────────────
@@ -243,7 +268,8 @@ def _in_module(v: dict[str, Any], path: str, own: bool) -> dict[str, bool]:
         name = v.get("caller_name") or v.get("caller") or v.get("procedure")
         if name:
             x = methods.get(name)
-            bad["caller"] = not x or not x["line"] < line <= x["last"] + 1
+            above = bool(x) and line_of(path, x["line"]).startswith("&")  # перехват назван по строке аннотации
+            bad["caller"] = not x or not x["line"] - above < line <= x["last"] + 1
             bad |= {k: v[k] != x["export"] for k in ("is_export", "caller_is_export") if x and k in v}
     if own and not flat:
         every, outer = list(methods), [n for n, x in methods.items() if x["export"]]
@@ -346,6 +372,10 @@ UNIQUE = {"unique_objects": ("object_name",), "unique_methods": ("target_method"
 UNIQUE |= {"unique_object_methods": ("object_name", "target_method"), "unique_extensions": ("extension_name",)}
 GROUPS = {"by_kind": "kind", "by_owner": "owner", "by_reason": "reason", "by_target": "target"}
 GROUPS |= {"by_annotation": "annotation", "code_by_kind": "kind"}
+# Списки имён, файлов и номеров строк: каждое названо один раз. В новом списке равные значения - не ошибка.
+ONCE = {"", "params", "forms", "commands", "types", "type", "attr_type", "tables", "content", "raw_content", "lines"}
+ONCE |= {"rights", "right_names", "matched_objects", "matched_types", "matched_sets", "source_types", "candidates"}
+ONCE |= {"source_type_sets", "modules_scanned", "register_records", "declared_registers", "declared_documents"}
 # Тип «Владелец» содержит и ссылку на контрагента, и его объект: объект назван дважды по делу.
 TWICE = ('"Catalog.Контрагенты"', "DefinedType.Владелец.")
 
@@ -404,12 +434,14 @@ def _numbers(v: dict[str, Any], cut_top: bool) -> dict[str, bool]:
     return bad
 
 
-def odd(v: Any, path: str = "", cut_top: bool = False) -> list[str]:
+def odd(v: Any, path: str = "", cut_top: bool = False, key: str = "") -> list[str]:
     """Что в ответе расходится с эталоном. path - файл, о котором спрашивали: в самих строках его может не быть."""
     if isinstance(v, list):
-        many = Counter(json.dumps(x, ensure_ascii=False, sort_keys=True) for x in v)
+        many = Counter(
+            json.dumps(x, ensure_ascii=False, sort_keys=True) for x in v if key in ONCE or isinstance(x, dict)
+        )
         twice = [x for x, n in many.items() if n > 1 and not any(t in x for t in TWICE)]
-        return [f"повтор: {x[:200]}" for x in twice] + [x for i in v for x in odd(i, path, cut_top)]
+        return [f"повтор: {x[:200]}" for x in twice] + [x for i in v for x in odd(i, path, cut_top, key)]
     if not isinstance(v, dict):
         return []
     own = next((v[k] for k in ("module_path", *PATHS) if isinstance(v.get(k), str) and v[k] in TEXTS), "")
@@ -420,7 +452,7 @@ def odd(v: Any, path: str = "", cut_top: bool = False) -> list[str]:
     if path in METHODS and "annotation" not in v:
         bad |= _in_module(v, path, bool(own))
     row = json.dumps(v, ensure_ascii=False)[:250]
-    return [x for i in v.values() for x in odd(i, path, cut_top)] + [f"{k}: {row}" for k, x in bad.items() if x]
+    return [x for k, i in v.items() for x in odd(i, path, cut_top, k)] + [f"{k}: {row}" for k, x in bad.items() if x]
 
 
 # ─────────────────────────── весь список ─────────────────────────────
@@ -459,18 +491,76 @@ FULL: dict[tuple[str, str], tuple[Callable[[Any], Any], Callable[[str], set[Any]
 ECHO = ("document", "object", "register", "query", "root", "from", "to")  # о чём спрашивали
 
 
+def _numbered(text: str) -> list[tuple[int, str]]:
+    """Строки вида «12 | текст». Строка без номера - чужая."""
+    found = [(re.fullmatch(r" *(\d+) \| ?(.*)", x), x) for x in text.split("\n")]
+    return [(int(g[1]), g[2]) if g else (0, x) for g, x in found]
+
+
+def _tree(text: str) -> list[str]:
+    """Файлы из дерева каталогов."""
+    top, *rest = text.split("\n")
+    at, out = [] if top == "." else [top], []
+    for g in (re.fullmatch(r"((?:│   |    )*)[├└]── (.+)", x) or [x, "", x] for x in rest):
+        at = [*at[: len(g[1]) // 4 + (top != ".")], g[2]]
+        out.append("/".join(at))
+    return [x for x, y in pairwise([*out, ""]) if not y.startswith(x + "/")]
+
+
+def texts(a: Answer) -> list[str]:
+    """Ответы текстом: тело метода, файл, дерево и сводка поиска сверены построчно. Справку help так не проверить."""
+    path, out = a.args.get("path", ""), []
+    if a.tool in ("read_file", "read_files"):
+        for p, t in {path: a.v}.items() if isinstance(a.v, str) else a.v.items():
+            want = list(enumerate(TEXTS.get(p, "").rstrip("\n").split("\n"), 1))
+            out += [] if _numbered(t) == want else [f"текст не тот: {p}"]
+    if a.tool == "read_procedure" and path in METHODS:
+        name = a.args["proc_name"]
+        for n, t in {name: a.v}.items() if isinstance(a.v, str) else a.v.items():
+            x, (body, *more) = METHODS[path].get(n), t.split("\n\n// === Перехвачен")
+            if x and x["line"] == x["last"]:  # конец таких методов сверяет module.*.тело
+                continue
+            want = list(enumerate(TEXTS[path].split("\n"), 1))[x["line"] : x["last"] + 1] if x else []
+            out += [] if _numbered(body) == want else [f"тело не то: {n}"]
+            for rows, file in ((_numbered(t), "../ext/" + path) for t in more):
+                notes = [x for i, x in rows if not i and names.path(file) not in names.path(x) and "Доработки" not in x]
+                if notes or [x for x in rows if x[0]] != _override(file, n):
+                    out.append(f"перехват не тот: {n}")
+    if a.tool == "tree" and any(p.startswith(path) for p in FILES):
+        near = {p for p in FILES if not path or p.startswith(path + "/")}
+        depth = a.args.get("max_depth", 3) + (path.count("/") + 1 if path else 0)
+        if sorted(_tree(a.v)) != sorted(p for p in near if p.count("/") < depth):
+            out.append("файлы не те")
+    if a.tool == "grep_summary":
+        near = {p: t.split("\n") for p, t in TEXTS.items() if p in FILES and p.startswith(path)}
+        want = {p: [(i, x.strip()) for i, x in enumerate(t, 1) if a.args["pattern"] in x] for p, t in near.items()}
+        want = {p: x for p, x in sorted(want.items()) if x}
+        parts = [f"  {p} ({len(x)} matches):" + "".join(f"\n    L{i}: {t}" for i, t in x) for p, x in want.items()]
+        head = f"{sum(map(len, want.values()))} matches in {len(want)} files:"
+        out += [] if a.v == "\n\n".join([head, *parts]) else ["строки не те"]
+    return out
+
+
+def _override(file: str, name: str) -> list[tuple[int, str]]:
+    """Перехват метода в модуле расширения вместе с аннотацией."""
+    lines = TEXTS.get(file, "").split("\n")
+    at = next((i for i, x in enumerate(lines) if x.startswith("&") and f'"{name}"' in x), 0)
+    last = next((x["last"] for x in METHODS.get(file, {}).values() if x["line"] > at), -1)
+    return [(i, x) for i, x in enumerate(lines, 1) if at < i <= last + 1]
+
+
 def partial(a: Answer) -> list[str]:
     """Чего в списке не хватает и что в нём лишнее, когда весь список известен."""
+    if isinstance(a.v, str) or a.tool in ("read_files", "read_procedure"):
+        return texts(a)
     asked = [str(x).split(".")[-1].lower() for x in a.args.values()]
     if isinstance(a.v, dict):
         said = {k: a.v[k].split(".")[-1].lower() for k in ECHO if isinstance(a.v.get(k), str)}
         bad = [f"ответ о другом: {k}={x}" for k, x in said.items() if x and x not in asked]
         whole = a.tool == "grep_read" and set(a.args) <= {"pattern", "path"}  # с context_lines вид текста другой
-        files = a.v if a.tool == "read_files" else a.v["files"] if whole else {}
-        for p, t in files.items():
-            if re.sub(r"(?m)^ *\d+ \| ?", "", t).split("\n") != TEXTS.get(p, "").rstrip("\n").split("\n"):
-                bad.append(f"текст не тот: {p}")
         if whole:
+            files = a.v["files"]
+            bad += texts(Answer("read_files", {}, a.stand, json.dumps(files)))
             near = {p: t.split("\n") for p, t in TEXTS.items() if p in FILES and p.startswith(a.args.get("path", ""))}
             want = {(p, i) for p, t in near.items() for i, x in enumerate(t, 1) if a.args["pattern"] in x}
             got = [(p, x["line"]) for p, x_ in a.v["matches"].items() for x in x_]
@@ -498,45 +588,3 @@ def partial(a: Answer) -> list[str]:
     return [f"нет строки: {x}" for x in sorted(want - got, key=str)] + [
         f"лишнее: {x}" for x in sorted(got - want, key=str)
     ]
-
-
-def known_names(lab: Lab) -> None:
-    """Все ответы раздела сразу: чужие имена и неверные поля, списки, числа."""
-    found: dict[str, list[list[tuple[Answer, str]]]] = {}
-    for a in lab.calls.values():
-        if a.stand not in ("cf", "cf-live") or not isinstance(a.v, (list, dict)):  # и отказ с пояснениями тоже
-            continue
-        # у этих двух path - каталог: фильтр из вызова и папка расширения
-        keys = PATHS[:1] + PATHS[2:] if a.tool in ("count_matches", "detect_extensions") else PATHS
-        looks: tuple[Callable[[], list[str]], ...] = (
-            lambda a=a, keys=keys: strangers(a.v, keys),
-            lambda a=a: odd(a.v, str(a.args.get("path", "")), "top" in a.args) + partial(a),
-        )
-        for bad, look in zip(found.setdefault(a.tool, [[], []]), looks):
-            try:
-                bad += [(a, x) for x in look()]
-            except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
-                # поле пропало или сменило вид: это сбой помощника, а не сканера
-                bad.append((a, f"ответ не разобрать: {type(exc).__name__}: {exc}"))
-    for tool, both in sorted(found.items()):
-        for kind, title, cause, want, bad in (
-            (
-                "names",
-                "только объекты, файлы и строки эталона",
-                "stranger",
-                "каждое имя и файл есть в эталоне",
-                both[0],
-            ),
-            ("rows", "поля, списки и числа верны", "row-odd", "всё как в эталоне, без повторов и лишнего", both[1]),
-        ):
-            lab.add(
-                f"{kind}.{tool}",
-                f"{tool}: в ответах {title}",
-                not bad,
-                tool=tool,
-                sev="crit",
-                cause=cause,
-                call=bad[0][0] if bad else None,
-                expected=want,
-                actual="; ".join(list(dict.fromkeys(x for _, x in bad))[:12]),
-            )

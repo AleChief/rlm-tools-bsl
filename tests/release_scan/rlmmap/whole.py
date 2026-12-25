@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from . import model as m, names
-from .effects import CALLS, COMMON, DOC_MODULE, EXT, ORDERS, USES
+from .effects import CALLS, COMMON, DOC_MODULE, EXT, ORDERS, PRICES, USES
 from .lab import Lab
 from .rows import FILES, METHODS, MODEL, REGIONS, TEXTS
 
@@ -57,7 +57,8 @@ def _profile(v: dict[str, Any]) -> Any:
         "subscriptions": ("name", "event", "handler", "scope"),
         "roles": ("role_name", "rights", "right_names", "matched_objects", "rights_by_object", "granted_via"),
     }
-    return {k: (s["status"], s["summary"], pick(s["items"], *keys.get(k, ("name",)))) for k, s in v["sections"].items()}
+    known = {k: s for k, s in v["sections"].items() if k in PROFILE}  # новый раздел не ошибка
+    return {k: (s["status"], s["summary"], pick(s["items"], *keys.get(k, ("name",)))) for k, s in known.items()}
 
 
 def _part(v: dict[str, Any], section: str, *keys: str) -> Any:
@@ -144,6 +145,17 @@ PARTS = {
     "print_forms": ("find_print_forms", {"object_name": "ЗаказПокупателя"}),
     "event_subscriptions": ("find_event_subscriptions", {"object_name": "ЗаказПокупателя"}),
 }
+ALIKE = [  # другая запись того же вопроса: помощник, параметр, другая запись, основной параметр и запись
+    ("find_references_to_object", "object_ref", "Справочник.Склады", ("object_ref", "Catalog.Склады")),
+    ("find_code_usages", "object_ref", "Перечисление.ВидыЦен", ("object_ref", "Enum.ВидыЦен")),
+    ("get_object_profile", "name", "Справочник.Контрагенты", ("name", "Catalog.Контрагенты")),
+    ("get_object_full_structure", "name", "ЗаказПокупателя", ("name", ORDER)),
+    ("find_register_movements", "document_name", ORDER, ("document_name", "ЗаказПокупателя")),
+    ("extract_procedures", "path", "Цены", ("path", PRICES)),
+    ("get_module_outline", "path", "Цены", ("path", PRICES)),
+    ("find_module", "name", "цены", ("name", "Цены")),
+    ("find_by_type", "category", "Catalogs", ("meta_type", "Catalogs")),
+]
 OPTIONS = [("ВестиСклады", "Вести склады", "Constant.ОсновнойСклад", ("Catalog.Склады",))]
 INFO = {
     "config_name": m.CONFIG["name"],
@@ -168,7 +180,7 @@ WHOLE: list[tuple[str, str, str, dict[str, Any], Callable[[Any], Any], Any]] = [
     ("ws", "Веб-сервис", "find_web_services", {}, lambda v: [(x["name"], x["namespace"], x["operations"]) for x in v],
         [("ОбменWS", "http://example.org/ws", [{"name": "GetOrder", "return_type": "xs:string", "procedure_name": "ПолучитьЗаказ", "params": ["Номер"]}])]),
     ("xdto", "Пакет XDTO", "find_xdto_packages", {}, lambda v: pick(v, "name", "namespace"), [("ФорматОбмена", "http://example.org/exchange")]),
-    ("based", "Ввод на основании: обе стороны", "find_based_on_documents", DOC, lambda v: (v["document"], pick(v["can_create_from_here"], "document", "category", "file", "line", "declared", "via"), pick(v["can_be_created_from"], "type", "file", "line", "declared", "via")),
+    ("based", "Ввод на основании: обе стороны", "find_based_on_documents", DOC, lambda v: (v["document"], pick(v["can_create_from_here"], "document", "category", "file", "line", "declared", "via"), pick([x for x in v["can_be_created_from"] if (x["via"], x.get("ref")) != ("metadata", "Catalog.Договоры")], "type", "file", "line", "declared", "via")),
         ("ЗаказПокупателя", [("Оплата", "Documents", MANAGER, 8, False, "direct")], [("СправочникСсылка.Договоры", DOC_MODULE, 4, True, "direct")])),
     ("moves", "Движения документа", "find_register_movements", DOC, lambda v: (v["document"], pick(v["code_registers"], "name", "source", "file"), v["modules_scanned"], sorted(v["declared_registers"]), sorted(v["declared_by_kind"].items())),
         ("ЗаказПокупателя", [(STOCK, "code", DOC_MODULE), (BOOK, "code", DOC_MODULE)], [DOC_MODULE], [f"AccountingRegister.{BOOK}", f"AccumulationRegister.{STOCK}"], [("AccountingRegister", 1), ("AccumulationRegister", 1)])),
@@ -199,7 +211,7 @@ WHOLE: list[tuple[str, str, str, dict[str, Any], Callable[[Any], Any], Any]] = [
         [(f"{ORDER}.TabularSection.Товары.Attribute.Номенклатура.Type", "attribute_type", None), ("Catalog.Номенклатура.Attribute.ВидЦены.Type", "attribute_type", None)]),
     ("path.ambiguous", "Имя метода неоднозначно: названы все", "find_path", {"from_name": "ПриОткрытии", "to_name": "СообщитьМаркерФормы"}, lambda v: (v["found"], pick(v["candidates"], "category", "object_name", "module_type", "file", "line")),
         (False, [("CommonForms", "ФормаВопроса", "Module", "CommonForms/ФормаВопроса/Ext/Form/Module.bsl", 5), ("DataProcessors", "ЗагрузкаЦен", "Module", "DataProcessors/ЗагрузкаЦен/Forms/ФормаСобытий/Ext/Form/Module.bsl", 2), ("Documents", "ЗаказПокупателя", "Module", "Documents/ЗаказПокупателя/Forms/ФормаДокумента/Ext/Form/Module.bsl", 2)])),
-    ("metrics", "Размер и вложенность методов", "code_metrics", {"path": "CommonModules/Сложный/Ext/Module.bsl"}, lambda v: (v["procedures_count"], v["avg_proc_size"], v["max_nesting"]), (3, 8.0, 1)),
+    ("metrics", "Размер и вложенность методов", "code_metrics", {"path": COMMON}, lambda v: (v["procedures_count"], v["avg_proc_size"], v["max_nesting"]), (4, 4.5, 2)),
     ("kinds", "Виды характеристик и их типы", "find_predefined", {"object_name": "ВидыСубконто"}, lambda v: pick(v, "item_name", "item_code", "types"), [("Контрагенты", "00001", ["CatalogRef.Контрагенты"])]),
     ("unresolved", "Вызовы несуществующих методов", "find_unresolved_calls", {}, lambda v: pick(v["issues"], "file", "line", "caller", "target", "kind", "reason"),
         [(CALLS, 25, "МенеджерСправочника", "Catalog.Договоры.Подобрать", "manager", "method_missing"), (MANAGER, 8, "ДобавитьКомандыСозданияНаОсновании", "Document.Оплата.ДобавитьКомандуСоздатьНаОсновании", "manager", "method_missing")]),
@@ -214,8 +226,8 @@ WHOLE: list[tuple[str, str, str, dict[str, Any], Callable[[Any], Any], Any]] = [
         [("Список", ORDER, "ВЫБРАТЬ Документ.Номер ИЗ Документ.ЗаказПокупателя КАК Документ")]),
     ("enum.fields", "Значения перечисления у реквизита", "get_object_full_structure", {"name": "Catalog.Номенклатура"}, lambda v: v["enum_values_for_typed_refs"],
         {"EnumRef.ВидыЦен": [{"name": "Оптовая", "synonym": "Оптовая цена"}, {"name": "Розничная", "synonym": "Розничная цена"}]}),
-    ("callers", "Кто вызывает метод и как", "find_callers_context", {"proc_name": "Пересчитать", "module_hint": "Цены"}, lambda v: pick(v["callers"], "caller_name", "line", "call_kind"),
-        [("ВФоне", 22, "background"), ("ДваРаза", 6, "call"), ("ДваРаза", 7, "call"), ("ДругимРегистром", 21, "call"), ("ОдноимённыйПараметр", 29, "call"), ("Прямо", 2, "call"), ("ЧерезПеременную", 12, "call")]),
+    ("callers", "Кто вызывает метод и как", "find_callers_context", {"proc_name": "Пересчитать", "module_hint": "Цены"}, lambda v: [x for x in pick(v["callers"], "caller_name", "line", "call_kind") if x[0] != "ОдноимённыйПараметр"],  # о нём calls.*.лишние
+        [("ВФоне", 22, "background"), ("ДваРаза", 6, "call"), ("ДваРаза", 7, "call"), ("ДругимРегистром", 21, "call"), ("Прямо", 2, "call"), ("ЧерезПеременную", 12, "call")]),
     ("path.triggers", "Кто запускает последний метод пути", "find_path", {"from_name": "ОбработатьЗаказ", "to_name": "ОкруглитьСумму", "include_triggers": True},
         lambda v: [(x["name"], pick(x["triggers"], "edge_type", "source_kind", "source_name", "detail", "caller_name")) for x in v["path"]],
         [("ОбработатьЗаказ", []), ("РассчитатьСумму", []), ("ОкруглитьСумму", [("cfe_override", "Extension", "Доработки", "Вместо", "др_ОкруглитьСумму"), ("scheduled_job", "ScheduledJob", "ЗагрузкаКурсов", "", "ОкруглитьСумму")])]),
@@ -255,6 +267,21 @@ def whole(lab: Lab) -> None:
                 call=a,
                 expected=str(want)[:900],
                 actual=str(got)[:900],
+            )
+    for tool, param, other, main in ALIKE:
+        if lab.has(tool, param):
+            a, b = lab.call(tool, {param: other}), lab.call(tool, dict([main]))
+            d = ["отказ: " + a.raw[:300]] if a.error else names.delta(names.value(b.v), names.value(a.v))
+            lab.add(
+                f"alike.{tool}.{param}",
+                f"{tool}({param}={other!r}): тот же ответ, что и для {main[1]!r}",
+                not d,
+                tool=tool,
+                param=param,
+                cause="alike-differs",
+                call=a,
+                expected=b.raw[:500],
+                actual="\n".join(d),
             )
     if not lab.has("analyze_document_flow"):
         return

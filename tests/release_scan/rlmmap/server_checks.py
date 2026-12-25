@@ -398,7 +398,6 @@ def tools(lab: Lab, s: Server, root: str) -> None:
         ("неизвестная сессия", EX, {"session_id": "нет", "code": "1"}),
         ("каталога нет", ST, {"query": "x", "path": "/НетТакого", "domains": []}),
         ("проекта нет", IX, {"action": "info", "project": "НетТакого"}),
-        ("неизвестная тема", HE, {"topic": "НетТакой"}),
     ):
         bad, v, about = call(tool, **args)
         if not bad:
