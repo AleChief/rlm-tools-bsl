@@ -153,6 +153,8 @@ class Stops(unittest.TestCase):
         self.assertEqual(self.why(), {}, "новое значение никому не мешает")
         now["enum"] = ["a"]
         self.assertEqual(self.why(), {"schema.t.tz": "больше не принимает: b"})
+        was["enum"] = []
+        self.assertEqual(self.why(), {"schema.t.tz": "принимает только значения из списка"}, "раньше годилось любое")
 
     def test_field_gone(self) -> None:
         answer = self.new["answers"]["cf t()"]

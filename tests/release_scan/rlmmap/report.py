@@ -299,13 +299,18 @@ def schema_changes(a: dict[str, Any], b: dict[str, Any]) -> list[dict[str, Any]]
                 for key, title in (("type", "тип"), ("enum", "список значений"), ("description", "описание")):
                     if m[key] != n[key]:
                         lost = [v for v in m["enum"] if v not in n["enum"]] if key == "enum" and n["enum"] else []
-                        what = "больше не принимает: " + ", ".join(map(str, lost)) if lost else f"изменилось: {title}"
+                        closed = key == "enum" and not m["enum"]  # годилось любое значение, остался список
+                        what = f"изменилось: {title}"
+                        if lost:
+                            what = "больше не принимает: " + ", ".join(map(str, lost))
+                        elif closed:
+                            what = "принимает только значения из списка"
                         schema.append(
                             {
                                 "tool": t,
                                 "param": p,
                                 "what": what,
-                                "bad": key == "type" and hurt("used", p) or bool(lost),
+                                "bad": key == "type" and hurt("used", p) or closed or bool(lost),
                                 "old": m[key],
                                 "new": n[key],
                             }
