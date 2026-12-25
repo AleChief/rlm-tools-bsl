@@ -289,7 +289,7 @@ def whole(lab: Lab) -> None:
     for part, (tool, args) in PARTS.items():
         b = lab.call(tool, args)
         if lab.has(tool) and not b.error:
-            d = names.delta(names.value(b.v), names.value((a.v or {}).get(part)))
+            d = names.delta(names.value(b.v), names.value(a.v.get(part) if isinstance(a.v, dict) else a.v))
             lab.add(
                 f"whole.flow.{part}",
                 f"Сводка о документе: раздел {part} тот же, что у {tool}",

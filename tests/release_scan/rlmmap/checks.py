@@ -16,7 +16,7 @@ from .rows import EXT_FILES, FILES, line_of, owner
 from .server import Down, Server
 from .sweep import known_names
 from .units import NEEDS_OTHER
-from .whole import whole
+from .whole import same, whole
 
 MODULES = {p: t for p, t in FILES.items() if p.endswith(".bsl") and isinstance(t, str) and t.strip()}
 
@@ -233,13 +233,14 @@ def negative(lab: Lab) -> None:
         lab.add(
             f"unknown.{t}",
             f"{name}: несуществующее имя не даёт чужих данных",
-            not quiet and not _raw(a),
+            "НетТакого" in a.text if a.error else not quiet,
             tool=t,
             param=name,
             area="param",
             sev="major",
             cause="unknown-name",
             call=a,
+            blank=True,
             expected="пусто или отказ, где названо имя",
         )
 
@@ -263,49 +264,52 @@ def modules(lab: Lab) -> None:
         want = [(x["name"], x["line"] + 1, x["last"] + 1, x["export"], x["params"]) for x in bsltext.methods(text)]
         if name:
             a = lab.call("find_module", {"name": name})
-            rows = [x for x in a.v or [] if x["path"] == path]
-            lab.add(
-                f"module.{short}.поиск",
-                f"{short}: find_module находит",
-                bool(rows)
-                and all((x["category"], x["object_name"]) == (cat, name) for x in rows)
-                and (form is None or all(x["form_name"] == form for x in rows)),
-                tool="find_module",
-                param="name",
-                cause="module-missing",
-                call=a,
-                expected=f"строка с {cat}, {name}",
-                actual=str(rows) if rows else "",
-            )
+            with lab.part(f"module.{short}.поиск", a):
+                rows = [x for x in a.v or [] if x["path"] == path]
+                lab.add(
+                    f"module.{short}.поиск",
+                    f"{short}: find_module находит",
+                    bool(rows)
+                    and all((x["category"], x["object_name"]) == (cat, name) for x in rows)
+                    and (form is None or all(x["form_name"] == form for x in rows)),
+                    tool="find_module",
+                    param="name",
+                    cause="module-missing",
+                    call=a,
+                    expected=f"строка с {cat}, {name}",
+                    actual=str(rows) if rows else "",
+                )
         a = lab.call("extract_procedures", {"path": path})
-        got = [(x["name"], x["line"], x["end_line"], x["is_export"], x["params"]) for x in a.v or []]
-        lab.add(
-            f"module.{short}.методы",
-            f"{short}: методы, строки и параметры",
-            got == want,
-            tool="extract_procedures",
-            param="path",
-            sev="crit" if len(got) < len(want) else "major",
-            cause="methods-wrong",
-            call=a,
-            expected=str(want)[:700],
-            actual="; ".join(names.delta([list(x) for x in want], [list(x) for x in got]))[:900],
-        )
+        with lab.part(f"module.{short}.методы", a):
+            got = [(x["name"], x["line"], x["end_line"], x["is_export"], x["params"]) for x in a.v or []]
+            lab.add(
+                f"module.{short}.методы",
+                f"{short}: методы, строки и параметры",
+                got == want,
+                tool="extract_procedures",
+                param="path",
+                sev="crit" if len(got) < len(want) else "major",
+                cause="methods-wrong",
+                call=a,
+                expected=str(want)[:700],
+                actual="; ".join(names.delta([list(x) for x in want], [list(x) for x in got]))[:900],
+            )
         a = lab.call("get_module_outline", {"path": path})
-        t = (a.v or {}).get("totals", {})
-        regions = bsltext.regions(text)
-        lab.add(
-            f"module.{short}.структура",
-            f"{short}: число методов и областей",
-            (t.get("methods"), t.get("exports"), t.get("regions"))
-            == (len(want), sum(x[3] for x in want), len(regions)),
-            tool="get_module_outline",
-            param="path",
-            cause="outline-wrong",
-            call=a,
-            expected=f"методов {len(want)}, экспортных {sum(x[3] for x in want)}, областей {len(regions)}",
-            actual=str(t),
-        )
+        with lab.part(f"module.{short}.структура", a):
+            t = (a.v or {}).get("totals", {})
+            regions = bsltext.regions(text)
+            lab.add(
+                f"module.{short}.структура",
+                f"{short}: число методов и областей",
+                (t.get("methods"), t.get("exports"), t.get("regions"))
+                == (len(want), sum(x[3] for x in want), len(regions)),
+                tool="get_module_outline",
+                param="path",
+                cause="outline-wrong",
+                call=a,
+                expected=f"методов {len(want)}, экспортных {sum(x[3] for x in want)}, областей {len(regions)}",
+                actual=str(t),
+            )
         lines = text.split("\n")
         bad = []
         for n, line, last, *_ in want:
@@ -325,36 +329,38 @@ def modules(lab: Lab) -> None:
             actual="не прочитаны: " + ", ".join(bad),
         )
         a = lab.call("code_metrics", {"path": path})
-        v = a.v or {}
-        lab.add(
-            f"module.{short}.метрики",
-            f"{short}: code_metrics считает строки и методы",
-            (v.get("procedures_count"), v.get("exports_count")) == (len(want), sum(x[3] for x in want))
-            and v.get("total_lines") in (len(lines), len(text.splitlines())),
-            tool="code_metrics",
-            param="path",
-            sev="minor",
-            cause="metrics-wrong",
-            call=a,
-            expected=f"строк {len(text.splitlines())}, методов {len(want)}",
-        )
+        with lab.part(f"module.{short}.метрики", a):
+            v = a.v or {}
+            lab.add(
+                f"module.{short}.метрики",
+                f"{short}: code_metrics считает строки и методы",
+                (v.get("procedures_count"), v.get("exports_count")) == (len(want), sum(x[3] for x in want))
+                and v.get("total_lines") in (len(lines), len(text.splitlines())),
+                tool="code_metrics",
+                param="path",
+                sev="minor",
+                cause="metrics-wrong",
+                call=a,
+                expected=f"строк {len(text.splitlines())}, методов {len(want)}",
+            )
     for path, text in MODULES.items():
         for x in bsltext.methods(text):
             if x["name"].startswith("Маркер"):
                 continue
             a = lab.call("find_definition", {"name": x["name"]})
-            rows = [(d["file"], d["line"]) for d in (a.v or {}).get("definitions", [])]
-            ok = (path, x["line"] + 1) in rows and all(x["name"] in line_of(*r) for r in rows)
-            lab.add(
-                f"definition.{names.path(path)}.{x['name']}",
-                f"Определение {x['name']} найдено",
-                ok,
-                tool="find_definition",
-                param="name",
-                cause="definition-missing",
-                call=a,
-                expected=f"{path}, строка {x['line'] + 1}",
-            )
+            with lab.part(f"definition.{names.path(path)}.{x['name']}", a):
+                rows = [(d["file"], d["line"]) for d in (a.v or {}).get("definitions", [])]
+                ok = (path, x["line"] + 1) in rows and all(x["name"] in line_of(*r) for r in rows)
+                lab.add(
+                    f"definition.{names.path(path)}.{x['name']}",
+                    f"Определение {x['name']} найдено",
+                    ok,
+                    tool="find_definition",
+                    param="name",
+                    cause="definition-missing",
+                    call=a,
+                    expected=f"{path}, строка {x['line'] + 1}",
+                )
 
 
 def calls(lab: Lab) -> None:
@@ -393,43 +399,65 @@ def calls(lab: Lab) -> None:
         for target, (hint, want) in truth.items():
             for h in {"", hint}:
                 a = lab.call("find_callers_context", {"proc_name": target, "module_hint": h}, stand)
-                got = {
-                    (c["file"], c["caller_name"], c["line"])
-                    for c in (a.v or {}).get("callers", [])
-                    if c.get("call_kind", "call") in ("call", "background")  # остальное - привязки: форма, перехват
-                    # у параметра с именем модуля строки либо нет, либо она помечена неточной
-                    and (c["caller_name"] != "ОдноимённыйПараметр" or c.get("edge_exact") is not False)
-                }
-                lost, extra = want - got, got - want
-                soft = stand == "cf-live" and lost == {(USES, "ВФоне", 22)}
                 tag = f"{stand}.{target}" + (".с подсказкой" if h else "")
-                lab.add(
-                    f"calls.{tag}",
-                    f"Вызовы {target} найдены"
-                    + (" с подсказкой модуля" if h else "")
-                    + (" без индекса" if "live" in stand else ""),
-                    a.error is False and (not lost or soft),
-                    tool="find_callers_context",
-                    param="module_hint" if h else "proc_name",
-                    sev="crit",
-                    cause="callers-missing",
-                    call=a,
-                    expected=f"вызовов {len(want)}",
-                    actual="нет: " + str(sorted(lost)),
-                )
-                lab.add(
-                    f"calls.{tag}.лишние",
-                    f"Среди вызовов {target} нет чужих"
-                    + (" с подсказкой модуля" if h else "")
-                    + (" без индекса" if "live" in stand else ""),
-                    not extra,
-                    tool="find_callers_context",
-                    param="module_hint" if h else "proc_name",
-                    cause="callers-shadowed" if all(x[1] == "ОдноимённыйПараметр" for x in extra) else "callers-extra",
-                    call=a,
-                    expected="в «ОдноимённыйПараметр» имя Цены - параметр, а не модуль",
-                    actual="лишние: " + str(sorted(extra)),
-                )
+                with lab.part(f"calls.{tag}", a):
+                    got = {
+                        (c["file"], c["caller_name"], c["line"])
+                        for c in (a.v or {}).get("callers", [])
+                        if c.get("call_kind", "call") in ("call", "background")  # остальное - привязки: форма, перехват
+                        # у параметра с именем модуля строки либо нет, либо она помечена неточной
+                        and (c["caller_name"] != "ОдноимённыйПараметр" or c.get("edge_exact") is not False)
+                    }
+                    lost, extra = want - got, got - want
+                    soft = stand == "cf-live" and lost == {(USES, "ВФоне", 22)}
+                    lab.add(
+                        f"calls.{tag}",
+                        f"Вызовы {target} найдены"
+                        + (" с подсказкой модуля" if h else "")
+                        + (" без индекса" if "live" in stand else ""),
+                        a.error is False and (not lost or soft),
+                        tool="find_callers_context",
+                        param="module_hint" if h else "proc_name",
+                        sev="crit",
+                        cause="callers-missing",
+                        call=a,
+                        expected=f"вызовов {len(want)}",
+                        actual="нет: " + str(sorted(lost)),
+                    )
+                    lab.add(
+                        f"calls.{tag}.лишние",
+                        f"Среди вызовов {target} нет чужих"
+                        + (" с подсказкой модуля" if h else "")
+                        + (" без индекса" if "live" in stand else ""),
+                        not extra,
+                        tool="find_callers_context",
+                        param="module_hint" if h else "proc_name",
+                        cause="callers-shadowed"
+                        if all(x[1] == "ОдноимённыйПараметр" for x in extra)
+                        else "callers-extra",
+                        call=a,
+                        expected="в «ОдноимённыйПараметр» имя Цены - параметр, а не модуль",
+                        actual="лишние: " + str(sorted(extra)),
+                    )
+                    if target != "Пересчитать":
+                        continue
+                    shadow = [
+                        (c["file"], c["line"], c.get("call_kind", "call"))
+                        for c in (a.v or {}).get("callers", [])
+                        if c["caller_name"] == "ОдноимённыйПараметр" and c.get("edge_exact") is not False
+                    ]
+                    other = [x for x in extra if x[1] != "ОдноимённыйПараметр"]
+                    lab.add(
+                        f"calls.{tag}.остальные",
+                        f"Кроме «ОдноимённыйПараметр», среди вызовов {target} нет чужих: {tag}",
+                        not a.error and not other and shadow in ([], [(CALLS, 29, "call")]),
+                        tool="find_callers_context",
+                        param="module_hint" if h else "proc_name",
+                        cause="callers-extra",
+                        call=a,
+                        expected=f"только строка 29 в {CALLS} или ни одной",
+                        actual=f"лишние: {other}, «ОдноимённыйПараметр»: {shadow}",
+                    )
     for stand in ("cf", "edt"):
         if stand in lab.stands:
             a = lab.call("find_call_hierarchy", {"name": "КонтрагентНачалоВыбора", "include_triggers": True}, stand)
@@ -455,22 +483,24 @@ def calls(lab: Lab) -> None:
         param="module_hint",
         cause="callers-extra",
         call=a,
+        blank=True,
         expected="пусто либо отказ, где назван этот модуль",
     )
     a = lab.call("find_callers_context", {"proc_name": "Пересчитать", "module_hint": "CommonModules/Цены"})
     b = lab.call("find_callers_context", {"proc_name": "Пересчитать", "module_hint": "CommonModule.Цены"})
     rows = lambda x: sorted((c["file"], c["line"]) for c in (x.v or {}).get("callers", []))  # noqa: E731
-    lab.add(
-        "calls.hint.folder",
-        "Подсказка «CommonModules/Цены» понята или отвергнута",
-        rows(a) == rows(b) != []
-        or "module_hint" in (a.text if a.error else str((a.v or {}).get("_meta", {}).get("hint", ""))),
-        tool="find_callers_context",
-        param="module_hint",
-        cause="hint-lost",
-        call=a,
-        expected=f"те же {len(rows(b))} вызовов, что у «CommonModule.Цены», или слова о том, что подсказка не подошла",
-    )
+    with lab.part("calls.hint.folder", b):
+        lab.add(
+            "calls.hint.folder",
+            "Подсказка «CommonModules/Цены» понята или отвергнута",
+            rows(a) == rows(b) != []
+            or "module_hint" in (a.text if a.error else str((a.v or {}).get("_meta", {}).get("hint", ""))),
+            tool="find_callers_context",
+            param="module_hint",
+            cause="hint-lost",
+            call=a,
+            expected=f"те же {len(rows(b))} вызовов, что у «CommonModule.Цены», или слова о том, что подсказка не подошла",
+        )
     a = lab.call("find_path", {"from_name": "Прямо", "to_name": "НикемНеВызывается"})
     lab.try_(
         "calls.nopath",
@@ -515,77 +545,81 @@ def objects(lab: Lab) -> None:
             x["synonym"] for x in a.v or [] if (x["object_name"], x["category"], x["owner"]) == (o.name, folder, "main")
         ]
         own = lambda a, o=o, rows=rows: set(rows(a)) == {o.syn}  # noqa: E731 - одна верная строка неверную не прикрывает
-        same = sum(p.name == o.name for p in m.OBJECTS)
-        lab.add(
-            f"kind.{o.kind}.поиск.{o.name}",
-            f"{full}: найден по имени",
-            own(a),
-            tool="search_objects",
-            param="query",
-            cause="object-missing",
-            call=a,
-            expected=f"строка {folder}, {o.name}" + (f", одноимённых объектов {same}" if same > 1 else ""),
-        )
-        if o.syn and o.syn != o.name:
-            a = lab.call("search_objects", {"query": o.syn})
-            lab.add(
-                f"kind.{o.kind}.синоним.{o.name}",
-                f"{full}: найден по синониму",
-                own(a),
-                tool="search_objects",
-                param="query",
-                cause="object-missing",
-                call=a,
-                expected=f"строка с синонимом «{o.syn}»",
-            )
+        many = sum(p.name == o.name for p in m.OBJECTS)
+        with lab.part(f"kind.{o.kind}.поиск.{o.name}", a):
+            with lab.part(f"kind.{o.kind}.синоним.{o.name}", a):
+                lab.add(
+                    f"kind.{o.kind}.поиск.{o.name}",
+                    f"{full}: найден по имени",
+                    own(a),
+                    tool="search_objects",
+                    param="query",
+                    cause="object-missing",
+                    call=a,
+                    expected=f"строка {folder}, {o.name}" + (f", одноимённых объектов {many}" if many > 1 else ""),
+                )
+            if o.syn and o.syn != o.name:
+                a = lab.call("search_objects", {"query": o.syn})
+                lab.add(
+                    f"kind.{o.kind}.синоним.{o.name}",
+                    f"{full}: найден по синониму",
+                    own(a),
+                    tool="search_objects",
+                    param="query",
+                    cause="object-missing",
+                    call=a,
+                    expected=f"строка с синонимом «{o.syn}»",
+                )
         if not (o.attrs or o.dims or o.res or o.tabs):
             continue
         a = lab.call("get_object_full_structure", {"name": full})
-        v = a.v or {}
-        want = {
-            "attributes": [x[0] for x in o.attrs],
-            "dimensions": [x[0] for x in o.dims],
-            "resources": [x[0] for x in o.res],
-            "tabular_sections": [x[0] for x in o.tabs],
-        }
-        got = {k: [x["name"] for x in v.get(k) or []] for k in want}
-        base = {k: sorted(x for x in got[k] if not x.startswith("др_")) for k in want}  # др_ - поля расширения
-        lab.add(
-            f"kind.{o.kind}.структура.{o.name}",
-            f"{full}: реквизиты, измерения, ресурсы, табличные части",
-            not a.error and all(sorted(want[k]) == base[k] for k in want),
-            tool="get_object_full_structure",
-            param="name",
-            cause="structure-wrong",
-            call=a,
-            expected=str(want),
-            actual="; ".join(names.delta(want, got)) or a.raw[:400],
-        )
+        with lab.part(f"kind.{o.kind}.структура.{o.name}", a):
+            v = a.v or {}
+            want = {
+                "attributes": [x[0] for x in o.attrs],
+                "dimensions": [x[0] for x in o.dims],
+                "resources": [x[0] for x in o.res],
+                "tabular_sections": [x[0] for x in o.tabs],
+            }
+            got = {k: [x["name"] for x in v.get(k) or []] for k in want}
+            base = {k: sorted(x for x in got[k] if not x.startswith("др_")) for k in want}  # др_ - поля расширения
+            lab.add(
+                f"kind.{o.kind}.структура.{o.name}",
+                f"{full}: реквизиты, измерения, ресурсы, табличные части",
+                not a.error and all(sorted(want[k]) == base[k] for k in want),
+                tool="get_object_full_structure",
+                param="name",
+                cause="structure-wrong",
+                call=a,
+                expected=str(want),
+                actual="; ".join(names.delta(want, got)) or a.raw[:400],
+            )
         a = lab.call("find_attributes", {"object_name": o.name})
-        rows2 = [
-            (x["attr_name"], x.get("attr_kind"), x.get("ts_name")) for x in a.v or [] if x.get("category") == folder
-        ]
-        got2 = {x for x in rows2 if not x[0].startswith("др_")}
-        need = {(c[0], "ts_attribute", t[0]) for t in o.tabs for c in t[1]}
-        address = [(x,) for x in re.findall(r"<AddressingAttribute .*?<Name>(\w+)<", o.kids)]
-        for kind, fields in (
-            ("attribute", o.attrs),
-            ("dimension", o.dims),
-            ("resource", o.res),
-            ("addressing_attribute", address),
-        ):
-            need |= {(x[0], kind, None) for x in fields}
-        lab.add(
-            f"kind.{o.kind}.реквизиты.{o.name}",
-            f"{full}: find_attributes называет все поля",
-            need == got2,
-            tool="find_attributes",
-            param="object_name",
-            cause="attributes-missing",
-            call=a,
-            expected=str(sorted(need, key=str)),
-            actual=f"нет: {sorted(need - got2, key=str)}; лишние: {sorted(got2 - need, key=str)}",
-        )
+        with lab.part(f"kind.{o.kind}.реквизиты.{o.name}", a):
+            rows2 = [
+                (x["attr_name"], x.get("attr_kind"), x.get("ts_name")) for x in a.v or [] if x.get("category") == folder
+            ]
+            got2 = {x for x in rows2 if not x[0].startswith("др_")}
+            need = {(c[0], "ts_attribute", t[0]) for t in o.tabs for c in t[1]}
+            address = [(x,) for x in re.findall(r"<AddressingAttribute .*?<Name>(\w+)<", o.kids)]
+            for kind, fields in (
+                ("attribute", o.attrs),
+                ("dimension", o.dims),
+                ("resource", o.res),
+                ("addressing_attribute", address),
+            ):
+                need |= {(x[0], kind, None) for x in fields}
+            lab.add(
+                f"kind.{o.kind}.реквизиты.{o.name}",
+                f"{full}: find_attributes называет все поля",
+                need == got2,
+                tool="find_attributes",
+                param="object_name",
+                cause="attributes-missing",
+                call=a,
+                expected=str(sorted(need, key=str)),
+                actual=f"нет: {sorted(need - got2, key=str)}; лишние: {sorted(got2 - need, key=str)}",
+            )
     folders = ("ChartsOfAccounts", "AccountingRegisters")
     kinds = ("ChartOfAccounts|План[а-я]* ?счетов", "AccountingRegister|Регистр[а-я]* ?бухгалтерии")
     both = lambda a: (  # noqa: E731 - в удачном ответе вид объекта записан каталогом, в отказе может быть и словами
@@ -614,6 +648,36 @@ def objects(lab: Lab) -> None:
             call=a,
             expected="названы оба объекта",
         )
+    for t, want in TWIN.items():  # пока назван один, сведения о нём всё равно должны быть верны
+        a = lab.call(t, {"name": "Хозрасчетный"})
+        lab.add(
+            f"kind.twins.{t}.сведения",
+            f"{t}: имя есть у двух объектов, сведения о названном верны",
+            both(a) or same(a.v, want),
+            tool=t,
+            param="name",
+            cause="whole-wrong",
+            call=a,
+            expected=f"названы оба объекта или {want}",
+        )
+
+
+# Что 1.53.0 отвечает на «Хозрасчетный»: сведения о регистре. О плане счетов она молчит, это kind.twins.
+_BOOK = {"name": "Хозрасчетный", "category": "AccountingRegisters"}
+_DIMS = {"dimensions": [{"name": "Организация"}], "resources": [{"name": "Сумма"}]}
+_FILE = {"modules": [{"path": "AccountingRegisters/Хозрасчетный/Ext/RecordSetModule.bsl"}]}
+_LINK = {"ref_object": "ChartOfAccounts.Хозрасчетный", "ref_kind": "linked_object", "used_in_suffix": "ChartOfAccounts"}
+TWIN: dict[str, dict[str, Any]] = {
+    "get_object_full_structure": {
+        "object_name": "Хозрасчетный",
+        "category": "AccountingRegisters",
+        "attributes": [],
+        "dimensions": [{"name": "Организация", "type": ["String"]}],
+        "resources": [{"name": "Сумма", "type": ["Number"]}],
+    },
+    "get_object_modules": {**_FILE, "totals": {"modules": 1, "methods": 1, "exports": 1, "overrides": 0}},
+    "analyze_object": {**_BOOK, **_FILE, "metadata": {**_DIMS, "name": "Хозрасчетный", "references": [_LINK]}},
+}
 
 
 REFS = {
@@ -678,37 +742,38 @@ REFS = {
 def references(lab: Lab) -> None:
     for target, sources in REFS.items():
         a = lab.call("find_references_to_object", {"object_ref": target})
-        used = [r["used_in"] for r in (a.v or {}).get("references", [])]
-        for s in sources:
+        with lab.part(f"ref.{target}.лишние", a):
+            used = [r["used_in"] for r in (a.v or {}).get("references", [])]
+            for s in sources:
+                lab.add(
+                    f"ref.{target}.{s}",
+                    f"{target}: ссылка из {s}",
+                    any(u == s or u.startswith(s + ".") or u.startswith(s) for u in used),
+                    tool="find_references_to_object",
+                    param="object_ref",
+                    cause="reference-missing",
+                    call=a,
+                    expected=f"{s}",
+                    actual="есть только: " + ", ".join(used),
+                )
+            # у подписки на все справочники сразу тип задан множеством, имени объекта в файле нет
+            alien = [
+                r["used_in"]
+                for r in (a.v or {}).get("references", [])
+                if "SourceTypeSet" not in r["used_in"]
+                and target.split(".")[1] not in str((FILES | EXT_FILES).get(r["path"], ""))
+            ]
             lab.add(
-                f"ref.{target}.{s}",
-                f"{target}: ссылка из {s}",
-                any(u == s or u.startswith(s + ".") or u.startswith(s) for u in used),
+                f"ref.{target}.лишние",
+                f"{target}: среди ссылок нет чужих",
+                not a.error and not alien,
                 tool="find_references_to_object",
                 param="object_ref",
-                cause="reference-missing",
+                cause="reference-extra",
                 call=a,
-                expected=f"{s}",
-                actual="есть только: " + ", ".join(used),
+                expected="в каждом названном файле есть имя объекта",
+                actual="лишние: " + ", ".join(alien) if alien else "",
             )
-        # у подписки на все справочники сразу тип задан множеством, имени объекта в файле нет
-        alien = [
-            r["used_in"]
-            for r in (a.v or {}).get("references", [])
-            if "SourceTypeSet" not in r["used_in"]
-            and target.split(".")[1] not in str((FILES | EXT_FILES).get(r["path"], ""))
-        ]
-        lab.add(
-            f"ref.{target}.лишние",
-            f"{target}: среди ссылок нет чужих",
-            not a.error and not alien,
-            tool="find_references_to_object",
-            param="object_ref",
-            cause="reference-extra",
-            call=a,
-            expected="в каждом названном файле есть имя объекта",
-            actual="лишние: " + ", ".join(alien) if alien else "",
-        )
     uses = {
         "Catalog.Контрагенты": {("manager", 2)},
         "Document.ЗаказПокупателя": {("manager", 3)},
@@ -722,20 +787,21 @@ def references(lab: Lab) -> None:
     }
     for target, want in uses.items():
         a = lab.call("find_code_usages", {"object_ref": target})
-        found = [(u["path"], u["kind"], u["line"]) for u in (a.v or {}).get("usages", [])]
-        got = {(kind, line) for path, kind, line in found if path == USES}
-        alien = [x for x in found if x[0] != USES and target.split(".")[1] not in line_of(x[0], x[2])]
-        lab.add(
-            f"usage.{target}",
-            f"{target}: использования в коде",
-            got == want and not alien,
-            tool="find_code_usages",
-            param="object_ref",
-            cause="usage-wrong",
-            call=a,
-            expected=str(sorted(want)),
-            actual=str(sorted(got)) + (f"; лишние {alien}" if alien else ""),
-        )
+        with lab.part(f"usage.{target}", a):
+            found = [(u["path"], u["kind"], u["line"]) for u in (a.v or {}).get("usages", [])]
+            got = {(kind, line) for path, kind, line in found if path == USES}
+            alien = [x for x in found if x[0] != USES and target.split(".")[1] not in line_of(x[0], x[2])]
+            lab.add(
+                f"usage.{target}",
+                f"{target}: использования в коде",
+                not a.error and got == want and not alien,
+                tool="find_code_usages",
+                param="object_ref",
+                cause="usage-wrong",
+                call=a,
+                expected=str(sorted(want)),
+                actual=str(sorted(got)) + (f"; лишние {alien}" if alien else ""),
+            )
 
 
 FACTS: list[tuple[str, str, str, dict[str, Any], Any, str]] = [
@@ -908,36 +974,37 @@ def parity(lab: Lab) -> None:
             ):
                 continue
             b = lab.call(t, to_edt(args) if stand == "edt" else args, stand)
-            (x, one), (y, two) = mend("cf", t, a.v), mend(stand, t, b.v, a.v)
-            d = ["отказ: " + b.raw[:300]] if b.error else names.delta(names.value(x), names.value(y))
-            if d and stand == "cf-live" and _admits(b.v):  # ответ сам предупреждает, что без индекса он неполон
-                continue
-            lab.add(
-                f"same.{stand}.{call}",
-                f"{call}: {title} - тот же ответ",
-                not d,
-                tool=t,
-                param=next(iter(args), None),
-                area=kind,
-                sev="major" if kind == "format" else "minor",
-                cause=f"{kind}-{t}",
-                call=b,
-                expected="ответ по выгрузке Конфигуратора с индексом: " + a.raw[:500],
-                actual="\n".join(d),
-            )
-            for f in (f for f in FLAWS if (f.pair, f.tool) == (stand, t)):
+            with lab.part(f"same.{stand}.{call}", b):
+                (x, one), (y, two) = mend("cf", t, a.v, b.v), mend(stand, t, b.v, a.v)
+                d = ["отказ: " + b.raw[:300]] if b.error else names.delta(names.value(x), names.value(y))
+                if d and stand == "cf-live" and _admits(b.v):  # ответ сам предупреждает, что без индекса он неполон
+                    continue
                 lab.add(
-                    f"same.{stand}.{call}.{f.name}",
-                    f"{call}: {title} - {f.title}",
-                    None if b.error else f.name not in one | two,
+                    f"same.{stand}.{call}",
+                    f"{call}: {title} - тот же ответ",
+                    None if a.blank and b.blank else not d,  # пусто везде: это ещё не согласие
                     tool=t,
                     param=next(iter(args), None),
                     area=kind,
                     sev="major" if kind == "format" else "minor",
-                    cause=f"{kind}-{t}.{f.name}",
-                    call=a if "cf" in f.at else b,
-                    expected=f.title,
+                    cause=f"{kind}-{t}",
+                    call=b,
+                    expected="ответ по выгрузке Конфигуратора с индексом: " + a.raw[:500],
+                    actual="\n".join(d),
                 )
+                for f in (f for f in FLAWS if (f.pair, f.tool) == (stand, t)):
+                    lab.add(
+                        f"same.{stand}.{call}.{f.name}",
+                        f"{call}: {title} - {f.title}",
+                        None if b.error else f.name not in one | two,
+                        tool=t,
+                        param=next(iter(args), None),
+                        area=kind,
+                        sev="major" if kind == "format" else "minor",
+                        cause=f"{kind}-{t}.{f.name}",
+                        call=a if "cf" in f.at else b,
+                        expected=f.title,
+                    )
 
 
 def silent(lab: Lab) -> None:
@@ -994,32 +1061,34 @@ def text(lab: Lab) -> None:
         rows = {(k, i + 1) for k, t in main.items() for i, line in enumerate(t.split("\n")) if word in line}
         if lab.has("git_search"):
             a = lab.call("git_search", {"pattern": word, "max_results": 1000})
-            got = found(a, word)
+            with lab.part(f"text.git.{word}", a):
+                got = found(a, word)
+                lab.add(
+                    f"text.git.{word}",
+                    f"git_search: «{word}» - все строки",
+                    got == rows and not a.error,
+                    tool="git_search",
+                    param="pattern",
+                    cause="grep-wrong",
+                    call=a,
+                    expected=f"строк {len(rows)}",
+                    actual=f"строк {len(got)}; нет {sorted(rows - got)[:3]}; лишние {sorted(got - rows)[:3]}",
+                )
+        a = lab.call("safe_grep", {"pattern": word, "max_files": 100})
+        want = {(k, i + 1) for k, t in {**bsl, **ext}.items() for i, line in enumerate(t.split("\n")) if word in line}
+        with lab.part(f"text.safe.{word}", a):
+            got = {(x["file"], x["line"]) for x in (a.v or {}).get("results", [])}
             lab.add(
-                f"text.git.{word}",
-                f"git_search: «{word}» - все строки",
-                got == rows and not a.error,
-                tool="git_search",
+                f"text.safe.{word}",
+                f"safe_grep: «{word}» - все строки",
+                got == want and not a.error,  # модулей меньше 100, обрезать нечего
+                tool="safe_grep",
                 param="pattern",
                 cause="grep-wrong",
                 call=a,
-                expected=f"строк {len(rows)}",
-                actual=f"строк {len(got)}; нет {sorted(rows - got)[:3]}; лишние {sorted(got - rows)[:3]}",
+                expected=f"строк {len(want)}",
+                actual=f"строк {len(got)}; нет {sorted(want - got)[:3]}; лишние {sorted(got - want)[:3]}",
             )
-        a = lab.call("safe_grep", {"pattern": word, "max_files": 100})
-        want = {(k, i + 1) for k, t in {**bsl, **ext}.items() for i, line in enumerate(t.split("\n")) if word in line}
-        got = {(x["file"], x["line"]) for x in (a.v or {}).get("results", [])}
-        lab.add(
-            f"text.safe.{word}",
-            f"safe_grep: «{word}» - все строки",
-            got == want and not a.error,  # модулей меньше 100, обрезать нечего
-            tool="safe_grep",
-            param="pattern",
-            cause="grep-wrong",
-            call=a,
-            expected=f"строк {len(want)}",
-            actual=f"строк {len(got)}; нет {sorted(want - got)[:3]}; лишние {sorted(got - want)[:3]}",
-        )
     if lab.has("git_search"):
         a = lab.call("git_search", {"pattern": "Цены[.]Пере[а-я]+", "regex": True})
         want = {(k, i + 1) for k, t in main.items() for i, line in enumerate(t.split("\n")) if "Цены.Пере" in line}
@@ -1051,19 +1120,20 @@ def text(lab: Lab) -> None:
             lab.call("glob_files", {"pattern": mask}, "cf-live") if "cf-live" in lab.stands else None,
         )
         if b and not a.error and not b.error:
-            same = sorted(a.v) == sorted(b.v)
-            lab.add(
-                f"text.glob.{mask}",
-                f"glob_files {mask}: с индексом и без - одни файлы",
-                same,
-                tool="glob_files",
-                param="pattern",
-                area="index",
-                cause="glob-differs",
-                call=a,
-                expected=f"файлов {len(b.v)}",
-                actual=f"файлов {len(a.v)}; нет {sorted(set(b.v) - set(a.v))[:3]}; лишние {sorted(set(a.v) - set(b.v))[:3]}",
-            )
+            with lab.part(f"text.glob.{mask}", a):
+                alike = sorted(a.v) == sorted(b.v)
+                lab.add(
+                    f"text.glob.{mask}",
+                    f"glob_files {mask}: с индексом и без - одни файлы",
+                    alike,
+                    tool="glob_files",
+                    param="pattern",
+                    area="index",
+                    cause="glob-differs",
+                    call=a,
+                    expected=f"файлов {len(b.v)}",
+                    actual=f"файлов {len(a.v)}; нет {sorted(set(b.v) - set(a.v))[:3]}; лишние {sorted(set(a.v) - set(b.v))[:3]}",
+                )
 
 
 def extension(lab: Lab) -> None:

@@ -110,11 +110,11 @@ def by_version(version: str, args: argparse.Namespace) -> dict:
     path = args.out / version / "report.json"
     if path.is_file() and not args.fresh:
         try:
-            rep = json.loads(path.read_text(encoding="utf-8"))
+            rep = report.read(path)
             if not report.cut(rep):  # оборванный отчёт не годится: сравнивать пришлось бы с пустотой
                 return rep
-        except (ValueError, KeyError, TypeError):  # недописан: прогон прервали
-            print(f"Отчёт {path} не читается, проверяю версию {version} заново.")
+        except release.Unavailable as exc:  # недописан: прогон прервали
+            print(f"{exc} Проверяю версию {version} заново.")
     venv, source = release.get(version, args.cache), release.source(version, args.cache)
     started = time.monotonic()
     rep = scan(venv, source, version, args.keep)
@@ -162,7 +162,7 @@ def stops(rep: dict, base: dict | None, diff: dict | None, accept: list[dict]) -
         found += [(f["id"], "больше нет ни в одном ответе") for f in diff["fields"]]
         if not down:  # после падения не выполнилось почти всё, причина уже названа
             found += [(c["id"], "проверка раньше проходила, а теперь не выполнилась") for c in diff["vanished"]]
-            found += [(c["id"], f"раньше отвечал, а теперь отказ: {c['what']}") for c in diff["refused"]]
+            found += [(c["id"], f"раньше отвечал, а теперь {c['what']}") for c in diff["refused"]]
     why: dict[str, str] = {}
     for i, text in found:
         why[i] = f"{why[i]}; {text}" if i in why else text
@@ -176,7 +176,7 @@ def stops(rep: dict, base: dict | None, diff: dict | None, accept: list[dict]) -
 def previous(args: argparse.Namespace, number: str) -> dict:
     """Отчёт версии, с которой сравниваем."""
     if args.baseline and args.baseline.endswith(".json"):
-        return json.loads(Path(args.baseline).read_text(encoding="utf-8"))
+        return report.read(Path(args.baseline))
     prev = (args.baseline or "").lstrip("v") or release.published(
         number or None, same=bool(args.source and not args.publish)
     )

@@ -7,6 +7,7 @@ import copy
 import http.client
 import io
 import json
+import re
 import subprocess
 import sqlite3
 import sys
@@ -64,7 +65,17 @@ def rep(version: str, *found: dict) -> dict:
     schema = {"t": {"description": "", "required": ["q"], "params": params}}
     answer = {"tool": "t", "args": {}, "stand": "cf", "answer": "{}", "fields": ["rows", "rows[].line", "rows[].path"]}
     head = {"version": version, "calls": 1, "seconds": 1, "schema": schema, "answers": {"cf t()": answer}}
+    head |= {"answered": ["cf t()"], "refused": {}, "blank": {}, "used": {}, "bare": {}, "static": {}}
     return {**head, "checks": [check("server.alive"), *found]}
+
+
+# Чем может оказаться файл прошлого отчёта. С пустотой сошёлся бы любой ответ, поэтому ни один вид не годится.
+UNFIT: dict[str, Any] = {x: x for x in ("", "{}", "null", "[]", '""', "0", "true", '{"checks": [', '{"a": 1}')}
+UNFIT |= {f"{k} = {x!r}": json.dumps({**rep("1.0.0"), k: x}) for k in ("checks", "schema") for x in ([], {}, None, 1)}
+UNFIT |= {f"{k} = {x!r}": json.dumps({**rep("1.0.0"), k: x}) for k in ("answers", "answered") for x in ([], {}, None)}
+UNFIT |= {f"version = {x!r}": json.dumps({**rep("1.0.0"), "version": x}) for x in ("", None)}
+UNFIT |= {"checks без id": json.dumps({**rep("1.0.0"), "checks": [{}]})}
+UNFIT |= {f"{k} без полей": json.dumps({**rep("1.0.0"), k: {"t": x}}) for k in ("answers", "schema") for x in ([], {})}
 
 
 def twice(first: dict, second: dict, old: dict) -> tuple[set[str], set[str]]:
@@ -207,6 +218,35 @@ class Stops(unittest.TestCase):
                 old = {**new, "answered": ["cf t(q='Прямо')"], "refused": {}, "checks": [check("a", "fail")]}
                 self.assertEqual({x["id"] for x in report.compare(new, old)["refused"]}, want)
                 self.assertEqual(set(verdict(new, old)[1]), want)
+
+    def test_emptied_answer(self) -> None:
+        """Ответ был, а теперь пуст: это такая же потеря, как отказ. Верную пустоту принимает своя проверка."""
+        lab, call = Lab([]), {"q": "Прямо"}
+        stop = {"call.cf t(q='Прямо')"}
+        for was, now, right, want in (
+            ("[1]", "[]", False, stop),
+            ("[1]", "null", False, stop),
+            ('{"rows": [1], "_meta": {"a": 1}}', "{}", False, stop),
+            ('{"rows": [1], "_meta": {"a": 1}}', '{"rows": [], "_meta": {"a": 1}}', False, stop),
+            ("[1]", "[]", True, set()),
+            ("[1]", "[2]", False, set()),
+            ('{"rows": []}', '{"rows": []}', False, set()),
+            ("[]", "[]", False, set()),
+            ("[]", "!ValueError: сбой", False, stop),
+            ("[]", "!ValueError: метода 'Прямо' нет", False, set()),
+            ("null", "!ValueError: сбой", False, set()),
+        ):
+            with self.subTest(was=was, now=now, right=right):
+                pair = []
+                for raw in (was, now):
+                    lab.calls, lab.checks = {"cf t(q='Прямо')": (a := Answer("t", call, "cf", raw))}, []
+                    lab.add("a", "Пусто верно", right, call=a, blank=right)
+                    pair.append(report.build(lab, {}, "1.1.0", "", "", 1))
+                self.assertEqual({x["id"] for x in report.compare(pair[1], pair[0])["refused"]}, want)
+                self.assertEqual(set(verdict(pair[1], pair[0])[1]), want)
+        old, new = rep("1.0.0"), {**rep("1.1.0"), "blank": {"cf t()": "[]"}, "answered": []}
+        self.assertEqual(twice(new, new, old)[0], {"call.cf t()"})
+        self.assertEqual(twice(new, rep("1.1.0"), old)[0], set(), "пусто в одном прогоне из двух")
 
     def test_server_did_not_start_is_named_alone(self) -> None:
         self.old["checks"].append(check("server.start"))
@@ -427,7 +467,7 @@ class Codes(unittest.TestCase):
             s.enter_context(mock.patch.object(release, "get", return_value=Path()))
             s.enter_context(mock.patch.object(release, "source", return_value=None))
             s.enter_context(mock.patch.object(scan, "scan", side_effect=runs))
-            s.enter_context(mock.patch.object(scan, "previous", side_effect=[base]))
+            s.enter_context(mock.patch.object(scan, "previous", side_effect=base if callable(base) else [base]))
             self.saved = s.enter_context(mock.patch.object(scan, "save", return_value=[]))
             s.enter_context(mock.patch.object(Path, "mkdir"))
             s.enter_context(mock.patch.object(sys, "stdout", out))
@@ -453,6 +493,20 @@ class Codes(unittest.TestCase):
         ):
             with self.subTest(name):
                 self.assertEqual(self.code([copy.deepcopy(r) for r in runs], copy.deepcopy(base)), want)
+
+    def test_unfit_baseline(self) -> None:
+        """Файл из --baseline не отчёт: код 3 и причина. Сохранённый отчёт такого вида - повод прогнать версию заново."""
+        real, fine = scan.previous, rep("1.1.0", check("a"))
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "report.json"
+            for name, text in {**UNFIT, "отчёт": json.dumps(rep("1.0.0", check("a")))}.items():
+                file.write_text(text, encoding="utf-8")
+                with self.subTest(name):
+                    base = lambda *a: real(*a)  # noqa: E731, B023
+                    want = 0 if name == "отчёт" else 3
+                    self.assertEqual(self.code([copy.deepcopy(fine)], base, "--baseline", str(file)), want)
+                    gaps = self.saved.call_args.args[0]["verdict"]["gaps"]
+                    self.assertEqual([x.partition(",")[0] for x in gaps], ["Сравнить не с чем"] * (want == 3))
 
     def test_failed_self_check_is_not_a_regression(self) -> None:
         """Самопроверка сканера не прошла: проверено не всё, но в самой программе ничего не отвалилось."""
@@ -843,8 +897,9 @@ class Releases(unittest.TestCase):
         cut, full = rep("1.0.0", check("server.start", "fail")), rep("1.0.0", check("a"))
         self.assertIs(self.by_version([cut, full]), full)
         self.assertIs(self.by_version([cut], seconds=scan.LIMIT), cut, "зависшую версию второй раз не ждём")
-        for ready in ('{"checks": [', "{}", json.dumps(cut), *(json.dumps(rep("1.0.0", blind(i))) for i in SELF)):
-            self.assertIs(self.by_version([full], ready), full)
+        for ready in (*UNFIT.values(), json.dumps(cut), *(json.dumps(rep("1.0.0", blind(i))) for i in SELF)):
+            with self.subTest(ready):
+                self.assertIs(self.by_version([full], ready), full)
         self.assertEqual(self.by_version([], json.dumps(full)), full)
 
 
@@ -1131,6 +1186,136 @@ class Files(unittest.TestCase):
                 found = self.replay(checks.parity, answers, find_predefined={})
                 self.assertEqual((found[cid], found[cid + ".code"]), (general, flaw))
 
+    def test_module_with_a_known_error_is_checked_whole(self) -> None:
+        """Метод в одну строку тянется до конца следующего. Такая карта модуля терпима, но больше ничего не прощает."""
+        path = next(p for p, x in rows.SEEN.items() if len(x) > 1)
+        right, known = (
+            [
+                {"name": x["name"], "line": x["line"] + 1, "end_line": x["last"] + 1, "is_export": x["export"]}
+                | {"type": rows.WORDS[x["kind"]][0], "params": x["params"]}
+                for x in seen.values()
+            ]
+            for seen in rows.SEEN[path]
+        )
+        for x in (*right, *known):
+            x["type"] = "Procedure" if x["name"] == "EnglishName" else x["type"]
+        self.assertEqual(len(known), len(right) - 1)
+        off = [*known[:-1], {**known[-1], "end_line": known[-1]["end_line"] + 1}]
+        for got, ok in (
+            (right, True),
+            (known, True),
+            (known[1:], False),
+            (known[:-1], False),
+            (off, False),
+            ([], False),
+        ):
+            with self.subTest([x["name"] for x in got]):
+                a = Answer("extract_procedures", {"path": path}, "cf", json.dumps(got))
+                self.assertEqual(sweep.look(a) == ([], []), ok)
+
+    def test_lost_and_foreign_rows_without_comparison(self) -> None:
+        """Потеря сразу на всех стендах: между собой ответы сошлись бы, поэтому каждый сверяется с эталоном."""
+        form = lambda n: {"form_name": n, "object_name": "ЗаказПокупателя", "category": "Documents"}  # noqa: E731
+        forms = [form("ФормаДокумента"), form("ФормаСписка")]
+        area = {"region": "Публичные", "line": 1, "end_line": 35, "totals": {"methods": 3, "exports": 3}}
+        path = next(p for p, x in rows.SEEN.items() if len(x) > 1)
+        node = {"name": "Курс", "callers": [], "meta": {"exact_rows": 0, "fallback_rows": 0}}
+        tree = {"root": "Курс", "direction": "callers", "depth": 2, "visited": 1, "tree": [node]}
+        ref = {"used_in": "Catalog.Договоры.Owners", "path": "Catalogs/Договоры.xml", "line": 3}
+        kind = {"used_in": "DefinedType.Владелец.Type", "path": "DefinedTypes/Владелец.xml", "line": None}
+        for tool, args, good, *wrong in (
+            ("parse_form", {"object_name": "ЗаказПокупателя"}, forms, forms[1:], [], None),
+            ("parse_form", {"object_name": "ЗаказПокупателя", "form_name": "ФормаСписка"}, forms[1:], []),
+            ("find_predefined", {"object_name": "Контрагенты"}, *([{"item_name": n} for n in x] for x in (("Розница", "Служебный"), ("Служебный",)))),
+            ("get_module_outline", {"path": path, "include_methods": False}, {"path": path, "outline": [area]}, {"path": path, "outline": []}, {}),
+            ("find_call_hierarchy", {"name": "Курс"}, tree, {**tree, "visited": 2}, {**tree, "tree": []}, {**tree, "tree": [{**node, "name": "Прямо"}]}, {**tree, "tree": [{**node, "meta": {"exact_rows": 1, "fallback_rows": 0}}]}),
+            ("find_definition", {"name": "Курс"}, {"name": "Курс"}, {"name": "Прямо"}),
+            ("find_references_to_object", {"object_ref": "Document.Оплата"}, {"references": [ref]}, {"references": [ref, ref]}, {"references": [kind, kind]}, {"references": [{**ref, "line": 4}]}),
+        ):  # fmt: skip
+            for v, ok in ((good, True), *((x, False) for x in wrong)):
+                with self.subTest(tool, v=v):
+                    self.assertEqual(sweep.look(Answer(tool, args, "cf", json.dumps(v))) == ([], []), ok)
+
+    def test_twin_is_described_right(self) -> None:
+        """Из двух одноимённых объектов назван один: это известная ошибка, а сведения о нём всё равно сверяются."""
+        cid, want = "kind.twins.get_object_modules", checks.TWIN["get_object_modules"]
+        both = "!ValueError: ChartsOfAccounts/Хозрасчетный или AccountingRegisters/Хозрасчетный"
+        for got, status in (
+            (want, ("fail", "pass")),
+            ({**want, "totals": {**want["totals"], "methods": 2}}, ("fail", "fail")),
+            ({}, ("fail", "fail")),
+            ("!сбой", ("fail", "fail")),
+            (both, ("pass", "pass")),
+        ):
+            with self.subTest(got):
+                found = self.replay(checks.objects, {("cf", "get_object_modules"): got})
+                self.assertEqual((found[cid], found[cid + ".сведения"]), status)
+
+    def test_answer_of_another_shape_does_not_stop_the_section(self) -> None:
+        """Один ответ сменил форму: не прошла его проверка с названием вызова, остальные проверки раздела выполнились."""
+        steps = {checks.modules: "extract_procedures", checks.calls: "find_callers_context", whole: "extract_queries"}
+        steps |= {checks.objects: "get_object_full_structure", checks.references: "find_code_usages"}
+        steps |= {checks.text: "safe_grep", checks.parity: "find_xdto_packages", checks.silent: "parse_form"}
+        for step, tool in steps.items():
+            full = set(self.replay(step, {}, **{tool: {}}))
+            for wrong in (
+                5,
+                "текст",
+                [1],
+                [None],
+                [[]],
+                True,
+                {"a": 1},
+                {"callers": [{}], "usages": [{}], "results": 1},
+            ):
+                with self.subTest(step.__name__, wrong=wrong):
+                    found = self.replay(step, {("cf", tool): wrong}, **{tool: {}})
+                    self.assertEqual({x for x in full if not x.endswith((".лишние", ".остальные"))} - set(found), set())
+
+    def test_empty_everywhere_is_not_agreement(self) -> None:
+        cid = "same.edt.find_predefined(object_name='Контрагенты')"
+        for cf, edt, want in (([], [], "skip"), ([], [{"name": "А"}], "fail"), ([{"name": "А"}], [], "fail")):
+            with self.subTest(cf=cf, edt=edt):
+                answers = {("cf", "find_predefined"): cf, ("edt", "find_predefined"): edt}
+                self.assertEqual(self.replay(checks.parity, answers, find_predefined={})[cid], want)
+
+    def test_new_field_next_to_a_known_error(self) -> None:
+        """В выгрузке состав пакета пуст, это известно. Новое поле в составе у EDT вместе с этим не ошибка."""
+        cid, row = "same.edt.find_xdto_packages()", {"name": "ФорматОбмена", "namespace": "http://example.org/exchange"}
+        fresh = [{**x, "namespace": row["namespace"]} for x in flaws.PACKAGE]
+        for types, want in ((flaws.PACKAGE, "pass"), (fresh, "pass"), (fresh[1:], "fail"), ([], "fail")):
+            with self.subTest(types):
+                answers = {("cf", "find_xdto_packages"): [{**row, "types": []}]}
+                answers |= {("edt", "find_xdto_packages"): [{**row, "types": types}]}
+                self.assertEqual(self.replay(checks.parity, answers, find_xdto_packages={})[cid], want)
+
+    def test_unknown_name_is_named_in_the_refusal(self) -> None:
+        for got, want in (([], "pass"), ("!ValueError: 'НетТакого' не найден", "pass"), ("!ValueError: сбой", "fail")):
+            found = self.replay(checks.negative, {("cf", "find_module"): got}, find_module={})
+            self.assertEqual(found["unknown.find_module"], want)
+
+    def test_known_foreign_caller_hides_no_other(self) -> None:
+        """Лишний вызов из «ОдноимённыйПараметр» известен. Он один, на своей строке, и других лишних нет."""
+        row = lambda n, line, **kw: {"file": effects.CALLS, "caller_name": n, "line": line, "call_kind": "call", **kw}  # noqa: E731
+        known, cid = row("ОдноимённыйПараметр", 29), "calls.cf.Пересчитать"
+        for got, want in (
+            ([], ("pass", "pass")),
+            ([known], ("fail", "pass")),
+            ([{**known, "edge_exact": False}], ("pass", "pass")),
+            ([{**known, "line": 30}], ("fail", "fail")),
+            ([{**known, "call_kind": "чужой"}], ("pass", "fail")),
+            ([known, known], ("fail", "fail")),
+            ([known, row("Курс", 5)], ("fail", "fail")),
+        ):
+            with self.subTest(got):
+                found = self.replay(checks.calls, {("cf", "find_callers_context"): {"callers": got}})
+                self.assertEqual((found[cid + ".лишние"], found[cid + ".остальные"]), want)
+
+    def test_usage_check_does_not_pass_on_a_refusal(self) -> None:
+        for got, want in (({"usages": []}, "pass"), ("!сбой", "fail")):
+            found = self.replay(checks.references, {("cf", "find_code_usages"): got})
+            self.assertEqual(found["usage.Catalog.Договоры"], want)
+
     def test_answers_for_edt_are_checked_row_by_row(self) -> None:
         file = "Catalogs/Контрагенты/Контрагенты.mdo"
         line = next(
@@ -1161,7 +1346,12 @@ class Files(unittest.TestCase):
             ("grep_summary", {"pattern": "Возврат 1", "path": "CommonModules/Цены"}, found),
         ):
             first, *rest = text.split("\n")
-            for lines, ok in (([first, *rest], True), ([first, *rest[1:]], False), ([first, "А = 1;", *rest], False)):
+            for lines, ok in (
+                ([first, *rest], True),
+                ([first, *rest[1:]], False),
+                ([first, "А = 1;", *rest], False),
+                ([first, *(re.sub(r"^ *\d+ \| |^[├└]── |^    L\d+: ", "", x) for x in rest)], False),
+            ):
                 with self.subTest(tool, lines=len(lines)):
                     self.assertEqual(rows.partial(Answer(tool, args, "cf", json.dumps("\n".join(lines)))) == [], ok)
 
@@ -1193,6 +1383,7 @@ class Files(unittest.TestCase):
             "module_path": checks.PRICES,
         }
         self.assertEqual(rows.odd([method]), [])
+        self.assertEqual(rows.odd([{**method, "param_info": [{"optional": False}] * 2}]), [])
         for wrong in ([method, method], [{**method, "params": ["Валюта", "Валюта"]}]):
             self.assertTrue(rows.odd(wrong))
         section = {"status": "ok", "summary": {}, "items": []}

@@ -12,6 +12,7 @@ from typing import Any
 from . import model
 from .causes import cause
 from .lab import AREAS, Lab
+from .release import Unavailable
 from .stands import STANDS
 from .units import GROUPS, SOURCES
 
@@ -30,6 +31,34 @@ GATES = (
     "server.projects.add",
     "server.index.build",
 )
+
+
+def read(path: Path) -> dict[str, Any]:
+    """Сохранённый отчёт. Негодный - причина отказаться от сравнения: с пустым сошёлся бы любой ответ."""
+    try:
+        rep = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
+        raise Unavailable(f"Отчёт {path} не читается: {exc}.") from None
+    if why := unfit(rep):
+        raise Unavailable(f"Отчёт {path} не годится для сравнения: {why}.")
+    return rep
+
+
+def unfit(rep: Any) -> str:
+    """Чего не хватает в отчёте. Если программа не запустилась, ответов и схемы в нём нет по праву."""
+    if not isinstance(rep, dict):
+        return "это не отчёт сканера"
+    parts = {"checks": list, "answers": dict, "schema": dict, "answered": list, "refused": dict, "used": dict}
+    parts |= {"bare": dict, "static": dict, "version": str, "blank": dict}
+    if bad := [k for k, kind in parts.items() if not isinstance(rep.get(k), kind)]:
+        return f"нет или не того вида {', '.join(bad)}"
+    try:
+        cut(rep), compare(rep, rep), [x["answer"][:1] for x in rep["answers"].values()]
+    except (AttributeError, KeyError, TypeError) as exc:
+        return f"записи не того вида, {type(exc).__name__}: {exc}"
+    started = not any(c["id"] == "server.start" and c["status"] == "fail" for c in rep["checks"])
+    need = ["version", "checks", *(["answers", "schema", "answered"] if started else [])]
+    return f"пусто {', '.join(bad)}" if (bad := [k for k in need if not rep[k]]) else ""
 
 
 def blocked(rep: dict[str, Any]) -> list[str]:
@@ -69,6 +98,7 @@ def build(
     # Верный отказ принимает своя проверка: она проходит. Остальные отказы сравниваются с ответами прошлой версии.
     right = {f"{c['stand']} {c['call']['code']}" for c in lab.checks if c["status"] == "pass" and "stand" in c}
     refused = {k: a.raw.lstrip("!").split("\n")[0][:200] for k, a in lab.calls.items() if a.error and k not in right}
+    empty = {f"{c['stand']} {c['call']['code']}" for c in lab.checks if c["status"] == "pass" and c.get("blank")}
     seen: dict[str, int] = {}
     for c in lab.checks:
         n = seen[c["id"]] = seen.get(c["id"], 0) + 1
@@ -105,6 +135,7 @@ def build(
         "answers": lab.snap,
         "answered": sorted(k for k, a in lab.calls.items() if not a.error and a.v not in ([], {}, "", None)),
         "refused": refused,
+        "blank": {k: a.raw[:40] for k, a in sorted(lab.calls.items()) if a.blank and k not in empty},
     }
 
 
@@ -172,6 +203,7 @@ def confirm(rep: dict[str, Any], again: dict[str, Any], base: dict[str, Any] | N
     rep["answers"] = {**again["answers"], **rep["answers"]}
     rep["answered"] = sorted({*rep.get("answered", ()), *again.get("answered", ())})
     rep["refused"] = {k: x for k, x in rep.get("refused", {}).items() if k in again.get("refused", ())}
+    rep["blank"] = {k: x for k, x in rep.get("blank", {}).items() if k in again.get("blank", ())}
     for k in ("used", "bare"):
         x, y = rep.get(k, {}), again.get(k, {})
         rep[k] = {t: sorted({*x.get(t, ()), *y.get(t, ())}) for t in sorted({*x, *y})}
@@ -343,10 +375,15 @@ def compare(new: dict[str, Any], old: dict[str, Any]) -> dict[str, Any]:
     ]
     seen = {f"{c['stand']} {c['call']['code']}" for c in (b[i] for i in out["regressed"]) if "stand" in c}
     broken = {s["tool"] for s in schema if s["bad"]}
+    # Раньше не нашлось ничего, а теперь отказ: верно, если он называет то, о чём спросили.
+    named = lambda k, x: any(v in x for v in re.findall(r"'([^']+)'", k))  # noqa: E731
+    was = {k for k, x in old.get("blank", {}).items() if x != "null"}
+    gone = {k: f"отказ: {x}" for k, x in new.get("refused", {}).items() if k not in was or not named(k, x)}
+    gone |= {k: "ответ пуст" for k in new.get("blank", {}) if k not in old.get("blank", {})}
     refused = [
         {"id": f"call.{k}", "tool": t, "what": x}
-        for k, x in new.get("refused", {}).items()
-        if k in old.get("answered", ()) and k not in seen
+        for k, x in gone.items()
+        if (k in old.get("answered", ()) or k in was) and k not in seen
         if (t := k.split(" ")[1].partition("(")[0]) not in broken
     ]
     answers = []

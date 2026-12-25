@@ -11,7 +11,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from .server import Server, crashed, traces
+from .server import Down, Server, crashed, traces
 from .stands import Stand
 from .units import READS
 
@@ -80,6 +80,14 @@ class Answer:
     @property
     def text(self) -> str:
         return self.raw if not isinstance(self.v, str) else self.v
+
+    @property
+    def blank(self) -> bool:
+        """Удачный ответ без данных: пустое значение или словарь, где пуст каждый список."""
+        if self.error or not self.v or not isinstance(self.v, dict):
+            return not self.error and self.v in (None, "", [], {})
+        kept = [x for k, x in self.v.items() if isinstance(x, (list, dict)) and k != "_meta" and not SHORTAGE.search(k)]
+        return bool(kept) and not any(kept)
 
     def shape(self) -> list[str] | None:
         """Из чего состоит удачный ответ. None - ответа нет."""
@@ -254,8 +262,9 @@ class Lab:
         table: str | None = None,
         at: str | None = None,
         crash: bool = False,
+        blank: bool = False,
     ) -> bool | None:
-        """crash: упал отдельный процесс. Повтором прогона такой сбой не снимается."""
+        """crash: упал отдельный процесс. Повтором прогона такой сбой не снимается. blank: и пустой ответ здесь верен."""
         rec: dict[str, Any] = {
             "id": cid,
             "title": title,
@@ -269,7 +278,7 @@ class Lab:
         reads = READS.get(tool or "") or [None]
         live = isinstance(call, Answer) and call.stand.endswith("-live")  # без индекса читаются сами файлы
         table = table or next((x for x in reads if live and x and not x.startswith("Индекс")), reads[0])
-        for k, v in (("table", table), ("at", at), ("note", note), ("crash", crash)):
+        for k, v in (("table", table), ("at", at), ("note", note), ("crash", crash), ("blank", blank)):
             if v:
                 rec[k] = v
         if isinstance(call, Answer):
@@ -300,6 +309,18 @@ class Lab:
         except Exception as e:
             ok, note = False, f"Ответ не того вида, что раньше: {type(e).__name__} {e}"
         return bool(self.add(cid, title, ok, call=a, note=note, **kw))
+
+    @contextlib.contextmanager
+    def part(self, cid: str, a: Answer, **kw: Any) -> Iterator[None]:
+        """Проверки одного ответа. Ответ не той формы - сбой проверки cid, а раздел выполняется дальше."""
+        try:
+            yield
+        except Down:
+            raise
+        except Exception as e:
+            kw = {"tool": a.tool, "param": next(iter(a.args), None), "cause": "answer-shape", **kw}
+            what = f"{code(a.tool, a.args)}: {type(e).__name__} {e}. Ответ: {short(a)}"
+            self.add(cid, f"{a.tool}: форма ответа прежняя", False, call=a, expected="те же поля", actual=what, **kw)
 
 
 def short(a: Answer, limit: int = 1500) -> str:

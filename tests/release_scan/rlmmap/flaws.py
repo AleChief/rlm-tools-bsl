@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from typing import Any, Callable, NamedTuple
 
 from .rows import MODEL, PREDEFINED, TEXTS
+from .whole import same
 
 ORDER = [{"name": "Номер", "type": "xs:string"}, {"name": "Сумма", "type": "xs:decimal"}]
 PACKAGE = [
@@ -39,10 +40,11 @@ def _verbs(v: Any, _: Any) -> None:
             x["http_method"] = "GET"
 
 
-def _types(v: Any, _: Any) -> None:
+def _types(v: Any, twin: Any) -> None:
+    right = [PACKAGE, *(x["types"] for x in twin or [] if same(x["types"], PACKAGE))]
     for x in v:
         if x["types"] == [] and x["name"] == "ФорматОбмена":
-            x["types"] = PACKAGE
+            x["types"] = right[-1]  # с полями, которых эталон ещё не знает
 
 
 def _events(v: Any, twin: Any) -> None:
@@ -61,10 +63,10 @@ def _templates(v: Any) -> list[dict[str, Any]]:
     return [{"name": t, "synonym": t, "template_type": kind(t)} for t in (o.templates if o else ())]
 
 
-def _cards(v: Any, _: Any) -> None:
-    near = v.get("metadata", v)
+def _cards(v: Any, twin: Any) -> None:
+    near, other = v.get("metadata", v), (twin or {}).get("metadata", twin or {}).get("templates")
     if (right := _templates(v)) and not near.get("templates"):
-        near["templates"] = right
+        near["templates"] = other if same(other, right) else right  # с полями, которых эталон ещё не знает
 
 
 def _names_only(v: Any) -> None:

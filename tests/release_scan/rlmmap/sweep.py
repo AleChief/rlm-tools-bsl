@@ -16,6 +16,10 @@ def look(a: Answer) -> tuple[list[str], list[str]]:
     # у этих двух path - каталог: фильтр из вызова и папка расширения
     keys = PATHS[:1] + PATHS[2:] if a.tool in ("count_matches", "detect_extensions") else PATHS
     out: tuple[list[str], list[str]] = [], []
+    if a.v is None or a.v == {}:  # ничего не нашлось - это пустой список, а не отсутствие ответа
+        if not a.error and a.tool != "read_procedure":  # у него null значит, что метода нет: об этом module.*.тело
+            out[1].append(f"вместо ответа {a.raw}")
+        return out
     for bad, find in (
         (out[0], lambda: strangers(a.v, keys)),
         (out[1], lambda: odd(a.v, str(a.args.get("path", "")), "top" in a.args) + partial(a)),
@@ -32,7 +36,7 @@ def known_names(lab: Lab) -> None:
     """Все ответы раздела сразу: чужие имена и неверные поля, списки, числа. У проекта EDT проверки свои."""
     found: dict[str, list[list[tuple[Answer, str]]]] = {}
     for a in lab.calls.values():
-        if a.stand in ("cf", "cf-live", "edt") and a.v is not None:  # и отказ с пояснениями тоже
+        if a.stand in ("cf", "cf-live", "edt"):  # и отказ с пояснениями тоже
             near = found.setdefault("edt." * (a.stand == "edt") + a.tool, [[], []])
             for bad, x in zip(near, look(a)):
                 bad += [(a, i) for i in x]
