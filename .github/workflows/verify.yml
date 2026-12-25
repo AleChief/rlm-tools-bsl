@@ -1,0 +1,199 @@
+name: Verify release scan
+
+# Проверка самого сканера, в PR не входит. В ветке форка: этот файл - .github/workflows/verify.yml,
+# broken.py - try/broken.py. Каждая задача сверяет код возврата с ожидаемым и падает при другом.
+on:
+  push:
+    branches: ['ci/release-scan']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  VERSION: 1.53.0
+
+jobs:
+  unit:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, py: '3.10' }
+          - { os: ubuntu-latest, py: '3.14' }
+          - { os: windows-latest, py: '3.14' }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with: { python-version: '${{ matrix.py }}' }
+      - run: python -m unittest discover tests/release_scan
+
+  # Что делает шаг Scan с каждым кодом сканера: 3 превращается в предупреждение, остальные доходят до задачи.
+  step:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with: { python-version: '3.12' }
+      - run: |
+          pip install -q pyyaml
+          python - <<'P'
+          import os, subprocess, tempfile, yaml
+          step = next(s for s in yaml.safe_load(open(".github/workflows/release-scan.yml"))["jobs"]["scan"]["steps"] if s.get("name") == "Scan")
+          box = tempfile.mkdtemp()
+          bad = 0
+          for code, want in ((0, 0), (1, 1), (2, 2), (3, 0), (4, 4)):
+              with open(f"{box}/python3", "w") as f:
+                  f.write(f'#!/bin/sh\necho "args: $*"\nexit {code}\n')
+              os.chmod(f"{box}/python3", 0o755)
+              env = {**os.environ, "PATH": f"{box}:{os.environ['PATH']}", "SOURCE": "true", "RELEASE": "", "BASELINE": ""}
+              r = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]], env=env, capture_output=True, text=True)
+              print(f"сканер {code}: шаг {r.returncode}, ждали {want}", r.stdout.splitlines())
+              bad |= r.returncode != want
+          raise SystemExit(bad)
+          P
+
+  # Отчёт исправной версии, с которым сравниваются сломанные.
+  base:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 try/broken.py base . --out first
+      - uses: actions/upload-artifact@v7
+        with: { name: first, path: 'first/base/${{ env.VERSION }}/report.json' }
+
+  broken:
+    needs: base
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [same, killed_once, hung, slow, no_start, edt_down, index_once, http_once, param, helper_param, enum, tool, helper, type, field, empty, wrong, stranger, owner, extra, noise, param_once, field_once, accepted, no_version, no_network, previous, previous_once, blind, old_blind, scanner_bug, bad_key, bad_baseline, bad_source, bad_release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: first, path: first }
+      - run: python3 try/broken.py ${{ matrix.case }} . --base first/report.json
+      # Карта после кода 2 открывается с причиной: над картой, а не только среди проверок
+      - if: matrix.case == 'no_start' || matrix.case == 'edt_down'
+        run: |
+          google-chrome --headless=new --no-sandbox --user-data-dir="$RUNNER_TEMP/chrome" --dump-dom "file://$PWD/out/${{ matrix.case }}/$VERSION/map.html" > dom.html 2> /dev/null
+          sed -n '/id="why"/,/<\/header>/p' dom.html | tee why.html | cut -c1-600
+          grep -q 'посредник: сервер не запускается' why.html
+      # Карта после кода 3: причина над картой на каждой вкладке, фразы «ничего не отвалилось» нет
+      - if: contains(fromJSON('["blind", "old_blind", "no_version", "no_network"]'), matrix.case)
+        run: |
+          for tab in map diff; do
+            google-chrome --headless=new --no-sandbox --user-data-dir="$RUNNER_TEMP/chrome" --dump-dom "file://$PWD/out/${{ matrix.case }}/$VERSION/map.html#$tab" > dom.html 2> /dev/null
+            python3 - <<'P'
+          import re
+          page = re.sub(r"<script.*?</script>", "", open("dom.html", encoding="utf-8").read(), flags=re.S)
+          said, why = re.search("ничего не отвалилось", page, re.I), "Проверено не всё: " in page
+          print("причина над картой:", why, "| фраза «ничего не отвалилось»:", bool(said))
+          raise SystemExit(bool(said) or not why)
+          P
+          done
+
+  # Версия против самой себя: код 0 и одинаковые списки сбоев, а не только их число.
+  repeats:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        part: [1, 2, 3]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env: { PYTHONUTF8: '1' }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with: { python-version: '3.14' }
+      - shell: bash
+        run: |
+          python tests/release_scan/scan.py --release $VERSION --baseline no --out r1 | grep '^Версия'
+          for i in 2 3 4; do
+            code=0; python tests/release_scan/scan.py --release $VERSION --baseline r1/$VERSION/report.json --out r$i > log.txt 2>&1 || code=$?
+            echo "=== прогон $i: код $code, ждали 0"; grep -E '^(Версия|Нестабильно|Проверено|Временная)' log.txt | cut -c1-400
+            [ $code = 0 ] || { cut -c1-300 log.txt; exit 1; }
+          done
+          python - <<'P'
+          import glob, json
+          runs = [{c["id"]: c["status"] for c in json.load(open(f, encoding="utf-8"))["checks"]} for f in sorted(glob.glob("r*/*/report.json"))]
+          every = sorted(set().union(*runs))
+          odd = {i: [r.get(i) for r in runs] for i in every if len({r.get(i) for r in runs}) > 1}
+          print("прогонов", len(runs), "проверок", len(every), "разошлись", odd)
+          raise SystemExit(bool(odd))
+          P
+
+  # Так сканер вызывает release.yml: сборка из исходников ветки против последнего выпуска.
+  source:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-scan.yml
+    with:
+      source: true
+
+  # Вызванная задача зелёная и при коде 3, поэтому итог сверяется по артефакту: сравнение было, остановок нет.
+  source_code:
+    needs: source
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with: { name: release-map, path: scan }
+      - run: |
+          cat scan/$VERSION-local/summary.txt
+          # исходники 1.53.0 сравниваются с выпуском, который был до них: повторный запуск не сравнит выпуск с собой
+          grep -q "^По сравнению с 1.52.0: отвалилось 0," scan/$VERSION-local/summary.txt
+          python3 - <<'P'
+          import glob, json
+          rep = json.load(open(glob.glob("scan/*-local/report.json")[0], encoding="utf-8"))
+          print(rep["version"], rep["verdict"])
+          raise SystemExit(any(rep["verdict"][k] for k in ("down", "stops", "gaps")))
+          P
+
+  # Русский диапазон в git_search: в локали C.UTF-8 git grep -E отвечает «Invalid collation character».
+  range:
+    needs: base
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with: { python-version: '3.12' }
+      - name: git grep в разных локалях
+        run: |
+          mkdir box && cd box && git init -q && printf 'Цены.Пересчитать();\n' > a.bsl && git add a.bsl
+          git --version
+          for l in C.UTF-8 en_US.UTF-8 C POSIX; do echo "$l: $(LC_ALL=$l git grep -nE 'Пере[а-я]+' 2>&1), код $?"; done
+      - name: git_search через сервер
+        run: |
+          python - <<'P'
+          import sys, tempfile
+          from pathlib import Path
+          sys.path.insert(0, "tests/release_scan")
+          from rlmmap import checks, release, stands
+          from rlmmap.lab import Lab
+          venv = release.get("1.53.0", Path("cache").resolve())
+          lab, box = Lab([]), Path(tempfile.mkdtemp(prefix="rlm-map-")).resolve() / "x"
+          stand = stands.Stand("cf", venv, box)
+          lab.servers.append(stand.server)
+          stand.open(venv)
+          lab.stands["cf"] = stand
+          lab.learn()
+          print("LC_ALL сервера:", stand.server.env.get("LC_ALL"))
+          for word in ("Цены[.]Пере[а-я]+", "Цены[.]Пере\\w+"):
+              print(word, "->", lab.call("git_search", {"pattern": word, "regex": True}).raw[:700])
+          checks.text(lab)
+          c = next(c for c in lab.checks if c["id"] == "text.git.range")
+          lab.close()
+          print("итог проверки:", c["status"], c.get("actual", "")[:300])
+          known = c["status"] == "fail" and "Invalid collation character" in c["actual"]
+          raise SystemExit(not (c["status"] == "pass" or known))
+          P

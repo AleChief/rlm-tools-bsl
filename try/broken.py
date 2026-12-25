@@ -1,0 +1,353 @@
+"""Сканер против испорченного сервера: возвращает ли он обещанный код.
+
+  python broken.py СЦЕНАРИЙ КОРЕНЬ_РЕПОЗИТОРИЯ --base first/1.53.0/report.json [--out out] [--cache cache] [--fast]
+  python broken.py --list
+
+Сценарий base готовит отчёт исправной версии, с которым сравниваются остальные. Сервер портится по-настоящему: между
+сканером и сервером стоит посредник (этот же файл с ключом --proxy). --fast оставляет
+один стенд и часть проверок; отчёт base нужен из такого же прогона.
+Код 0 - сценарий дал ожидаемый код возврата по ожидаемой причине, 1 - нет.
+"""
+from __future__ import annotations
+
+import argparse, json, os, re, runpy, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+from pathlib import Path
+
+RELEASE = "1.53.0"
+KILL_AT = 60  # на каком вызове сервер основного стенда падает или замолкает
+# сценарий: (код, ключи сканера, что должно быть названо в итоге: id остановки, причина падения или строка журнала)
+CASES = {
+    "base": ("*", [], ""),
+    "same": (0, [], ""),
+    "killed_once": (2, [], "cf/home"),
+    "hung": (2, [], "cf/home"),
+    "slow": (2, [], "время прогона вышло"),
+    "no_start": (2, [], "server.start"),
+    "edt_down": (2, [], "edt/home: посредник: сервер не запускается"),
+    "index_once": (2, [], "update.body.cf.plain"),
+    "http_once": (1, [], "http.alive"),
+    "param": (1, [], "schema.rlm_start.effort"),
+    "helper_param": (1, [], "schema.find_attributes.object_name"),
+    "enum": (1, [], "schema.rlm_execute.detail_level"),
+    "tool": (1, [], "schema.rlm_help"),
+    "helper": (1, [], "schema.find_path"),
+    "type": (1, [], "schema.rlm_start.max_llm_calls"),
+    "field": (1, [], "field.find_path._meta.visited_cap"),
+    "empty": (1, [], "field.find_exports.[].params[]"),
+    "wrong": (1, [], "fact.enum"),
+    "stranger": (1, [], "names.search_objects"),
+    "owner": (1, [], "rows.search_methods"),
+    "extra": (1, [], "whole.plan"),
+    "noise": (1, [], "server.stdout"),
+    "param_once": (0, [], "Нестабильно, в одном прогоне из двух  schema.rlm_start.effort"),
+    "field_once": (0, [], "Нестабильно, в одном прогоне из двух  field.find_path._meta.visited_cap"),
+    "accepted": (0, [], "Принято намеренно  schema.rlm_start.effort"),
+    "no_version": (3, ["--baseline", "0.0.1"], "Сравнить не с чем"),
+    "no_network": (3, ["--baseline", ""], "Сравнить не с чем"),
+    "previous": (0, ["--baseline", "1.52.0"], "По сравнению с 1.52.0: отвалилось 0"),
+    "previous_once": (0, ["--baseline", RELEASE], "прогонов 3"),
+    "blind": (3, [], "Проверки замечают испорченную выгрузку"),
+    "old_blind": (3, [], f"Отчёт прошлой версии {RELEASE} неполный"),
+    "scanner_bug": (4, [], "нет такого ключа"),
+    "bad_key": (4, ["--nope"], "unrecognized arguments"),
+    "bad_baseline": (4, ["--baseline", "missing.json"], "нет файла"),
+    "bad_source": (4, ["--source", "."], "нет файла pyproject.toml"),
+    "bad_release": (4, ["--release", "0.0.1"], "Не удалось поставить"),
+}
+# что посредник портит и только ли в первом прогоне
+SPOILS = {"killed_once", "hung", "slow", "no_start", "edt_down", "http_once", "param", "helper_param", "enum", "tool", "helper", "type", "field", "empty", "wrong", "stranger", "owner", "extra", "noise", "param_once", "field_once", "accepted"}
+# помощники, чьи ответы он портит
+SPOILED = {"find_path", "find_exports", "find_enum_values", "search_objects", "search_methods", "find_exchange_plan_content"}
+
+
+# ─────────────────────────── посредник ───────────────────────────
+
+
+def spoil(name: str, method: str, helper: str, answer: dict) -> None:
+    """Правит ответ сервера на месте."""
+    if method == "tools/list":
+        tools = answer["result"]["tools"]
+        by = {t["name"]: t["inputSchema"]["properties"] for t in tools}
+        if name in ("param", "param_once", "accepted"):
+            del by["rlm_start"]["effort"]
+        if name == "type":
+            s = by["rlm_start"]["max_llm_calls"]
+            for x in s.get("anyOf") or [s]:
+                if x.get("type") == "integer":
+                    x["type"] = "string"
+        if name == "enum":
+            s = by["rlm_execute"]["detail_level"]
+            for x in s.get("anyOf") or [s]:
+                if "enum" in x:
+                    x["enum"] = [v for v in x["enum"] if v != "usage"]
+        if name == "tool":
+            answer["result"]["tools"] = [t for t in tools if t["name"] != "rlm_help"]
+    content = (answer.get("result") or {}).get("content")
+    if not content or method != "tools/call":
+        return
+    try:
+        v = json.loads(content[0]["text"])
+    except ValueError:
+        return
+    if helper == "rlm_start" and "available_functions" in v:
+        rows = v["available_functions"]
+        if name == "helper":
+            rows = [x for x in rows if not x.startswith("find_path(")]
+        if name == "helper_param":
+            rows = [re.sub(r", object_name=''", "", x) if x.startswith("find_attributes(") else x for x in rows]
+        v["available_functions"] = rows
+    elif helper in SPOILED and v.get("stdout"):
+        try:
+            x = json.loads(v["stdout"])
+        except ValueError:
+            return
+        if name in ("field", "field_once") and helper == "find_path":
+            (x.get("_meta") or {}).pop("visited_cap", None)
+        if name == "empty" and helper == "find_exports":
+            for row in x:
+                row["params"] = []
+        if name == "wrong" and helper == "find_enum_values":
+            for row in x.get("values", []):
+                row["synonym"] = row["name"]
+        if name == "stranger" and helper == "search_objects" and x and isinstance(x, list):  # к верным строкам - ещё одна
+            x.append({**x[0], "object_name": "НетТакого"})
+        if name == "owner" and helper == "search_methods" and isinstance(x, list):  # у каждой строки чужой владелец
+            for row in x:
+                row["owner"] = "extension:Чужое"
+        if name == "extra" and helper == "find_exchange_plan_content" and x and isinstance(x, list):  # объект есть, но не в плане
+            x.append({"ref": "Catalog.Склады", "auto_record": False})
+        v["stdout"] = json.dumps(x, ensure_ascii=False) + "\n"
+    else:
+        return
+    content[0]["text"] = json.dumps(v, ensure_ascii=False)
+
+
+def relay(real: list[str]) -> int:
+    """HTTP: на третьем соединении (health, initialize, чужой Origin) сервер убит."""
+    port = int(real[-1])
+    with socket.socket() as k:
+        k.bind(("127.0.0.1", 0))
+        inner = k.getsockname()[1]
+    p = subprocess.Popen([*real[:-1], str(inner)])
+    signal.signal(signal.SIGTERM, lambda *_: (p.kill(), os._exit(0)))
+    while True:  # слушать начинаем, когда сервер готов: иначе первые соединения уйдут на ожидание
+        try:
+            socket.create_connection(("127.0.0.1", inner), 1).close()
+            break
+        except OSError:
+            time.sleep(0.2)
+    s = socket.socket()
+    s.bind(("127.0.0.1", port))
+    s.listen(20)
+    for n in range(1, 1000):
+        a, _ = s.accept()
+        if n == 3:
+            p.kill()
+            p.wait()
+            print("посредник: сервер HTTP убит", file=sys.stderr, flush=True)
+            os._exit(1)
+        b = socket.create_connection(("127.0.0.1", inner))
+
+        def pump(x: socket.socket, y: socket.socket) -> None:
+            try:
+                while data := x.recv(65536):
+                    y.sendall(data)
+                y.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+        for x, y in ((a, b), (b, a)):
+            threading.Thread(target=pump, args=(x, y), daemon=True).start()
+    return 0
+
+
+def proxy(name: str, run: int, real: list[str]) -> int:
+    first, place = run == 1, Path.cwd().parent
+    main = place.name == "cf" and place.parent.name != "bad"
+    if name == "no_start" or name == "edt_down" and place.name == "edt":
+        print("посредник: сервер не запускается", file=sys.stderr)
+        return 1
+    if "--transport" in real:
+        return relay(real)
+    if name in ("param_once", "field_once", "killed_once") and not first:
+        return subprocess.call(real)
+    p = subprocess.Popen(real, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    asked: dict[int, tuple[str, str]] = {}
+
+    def up() -> None:
+        for n, line in enumerate(sys.stdin.buffer, 1):
+            if name == "killed_once" and main and n == KILL_AT:
+                print("посредник: сервер убит", file=sys.stderr, flush=True)
+                p.kill()
+                return
+            if name == "hung" and main and n >= KILL_AT:
+                continue  # сервер жив, но на вызовы больше не отвечает
+            m = json.loads(line)
+            if "id" in m:
+                a = m.get("params", {})
+                code = re.match(r"_show\(lambda: (\w+)\(", (a.get("arguments") or {}).get("code") or "")
+                asked[m["id"]] = m["method"], code[1] if code else a.get("name", "")
+            try:
+                p.stdin.write(line)
+                p.stdin.flush()
+            except OSError:
+                return
+        p.stdin.close()
+
+    threading.Thread(target=up, daemon=True).start()
+    if name == "noise":
+        print("DEBUG: сервер запущен", flush=True)
+    for line in p.stdout:
+        m = json.loads(line)
+        if "id" in m and "method" not in m:
+            spoil(name, *asked.pop(m["id"], ("", "")), m)
+        if name == "slow":
+            time.sleep(1.5)
+        sys.stdout.buffer.write(json.dumps(m, ensure_ascii=False).encode() + b"\n")
+        sys.stdout.buffer.flush()
+    code = p.wait()
+    os._exit(1 if name == "killed_once" and main else code)
+
+
+# ─────────────────────────── сканер ───────────────────────────
+
+
+def scan(name: str, root: Path, box: Path, base: str, out: Path, cache: Path, fast: bool) -> int:
+    """Прогон сканера из копии: рабочая копия не меняется, даже когда портится accepted_changes.json."""
+    code = box / "release_scan"
+    shutil.copytree(root / "tests/release_scan", code, ignore=shutil.ignore_patterns("cache", "results", "__pycache__"))
+    sys.path.insert(0, str(code))
+    from rlmmap import checks, index_checks, release, report, selftest, server_checks, stands
+    from rlmmap.server import Server
+
+    runs, build, real = {"n": 0}, stands.build, stands.serve
+
+    def counted(*a, **k):
+        runs["n"] += 1
+        if name == "slow":  # настоящий предел 15-30 минут, здесь важно только поведение
+            Server.until = time.monotonic() + 60
+        if name == "previous_once" and runs["n"] == 2:
+            raise RuntimeError("проба: прошлая версия не запустилась")
+        return build(*a, **k)
+
+    stands.build = counted
+    if name in SPOILS:
+
+        def through(venv, *a):
+            if "--transport" in a and (name != "http_once" or runs["n"] != 1):
+                return real(venv, *a)  # посредника остановят сигналом, а сервер за ним остался бы работать
+            return [sys.executable, "-X", "utf8", __file__, "--proxy", name, str(runs["n"]), *real(venv, *a)]
+
+        stands.serve = server_checks.serve = through
+    if fast:  # один стенд, несколько разделов и одна правка индекса: прогон вчетверо короче, коды те же
+        stands.STANDS = {k: v for k, v in stands.STANDS.items() if k == "cf" or name == "edt_down" and k == "edt"}
+        checks.STEPS = (checks.base, checks.facts, checks.objects, checks.whole, checks.known_names)
+        index_checks.CASES = [c._replace(both=False) for c in index_checks.CASES if c.key == "body"]
+        index_checks.MODES = {"plain": index_checks.MODES["plain"]}
+        server_checks.run = server_checks.neighbours = lambda *a: None
+        if name != "blind":
+            selftest.damage = lambda *a: None
+    if name == "index_once":
+        run = index_checks.command
+
+        def fell(argv, env, cwd):
+            if runs["n"] == 1 and argv[2] == "update" and "body-plain-cf" in argv[3]:
+                argv = [sys.executable, "-c", "import os; os.abort()"]
+            return run(argv, env, cwd)
+
+        index_checks.command = fell
+    if name == "blind":  # испорченная выгрузка подменена исправной
+        selftest.DAMAGE = {k: (x, x) for k, (x, _) in selftest.DAMAGE.items()}
+    if name == "old_blind":  # самопроверка не прошла только в сохранённом отчёте прошлой версии
+        old = json.loads(Path(base).read_text(encoding="utf-8"))
+        for c in old["checks"]:
+            c["status"] = "fail" if c["cause"] == "scanner" else c["status"]
+        base = str(box / "old.json")
+        Path(base).write_text(json.dumps(old), encoding="utf-8")
+    if name == "scanner_bug":
+        report.build = lambda *a: {}["нет такого ключа"]
+    if name == "no_network":
+        release.PYPI = "http://127.0.0.1:9/json"
+        release.time = type("T", (), {"sleep": staticmethod(lambda s: None)})
+    if name == "accepted":
+        entry = {"id": "schema.rlm_start.effort", "baseline": RELEASE, "reason": "проба"}
+        (code / "accepted_changes.json").write_text(json.dumps([entry]), encoding="utf-8")
+    argv = ["--release", RELEASE, "--baseline", base or "no", "--out", str(out), "--cache", str(cache)]
+    for key, value in zip(*[iter(CASES[name][1])] * 2):
+        i = argv.index(key) if key in argv else len(argv)
+        argv[i : i + 2] = [key, value] if value else []
+    if name == "bad_source":
+        argv = ["--source", str(box), "--cache", str(cache)]
+    sys.argv = [str(code / "scan.py"), *(argv if len(CASES[name][1]) != 1 else CASES[name][1])]
+    try:
+        runpy.run_path(sys.argv[0], run_name="__main__")
+    except SystemExit as exc:
+        return exc.code
+    finally:
+        print(f"прогонов {runs['n']}", flush=True)
+    return 0
+
+
+def proof(name: str, code: int, base: dict, rep: dict, log: str) -> list[str]:
+    """Чем доказан код: названа именно та поломка, и в прошлой версии эта проверка проходила."""
+    want, word = CASES[name][0], CASES[name][2]
+    out = [] if want in (code, "*") else [f"код {code}, ждали {want}"]
+    verdict = rep.get("verdict") or {}
+    if word and word not in log and word not in verdict.get("stops", {}) and word not in verdict.get("down", []):
+        out.append(f"в итоге не названо: {word}")
+    if want == 1:
+        was = {c["id"]: c["status"] for c in base["checks"]}
+        have = {f"field.{a['tool']}.{f}" for a in base["answers"].values() for f in a["fields"] or []}
+        for i in rep["verdict"]["stops"]:
+            t, _, p = i.removeprefix("schema.").partition(".")
+            fine = t in base["schema"] and (not p or p in base["schema"][t]["params"]) if i.startswith("schema.") else i in have if i.startswith("field.") else was.get(i) == "pass"
+            print(f"  останавливает {i}: {rep['verdict']['stops'][i]}; в прошлой версии {'было в порядке' if fine else 'НЕ БЫЛО в порядке'}")
+            if not fine:
+                out.append(f"{i} и раньше не проходила")
+    if want == 2:
+        print("  упало:", rep["verdict"]["down"])
+    return out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("name", choices=CASES)
+    ap.add_argument("root", type=Path)
+    ap.add_argument("--base", default="")
+    ap.add_argument("--out", type=Path, default=Path("out"))
+    ap.add_argument("--cache", type=Path, default=Path("cache"))
+    ap.add_argument("--fast", action="store_true")
+    a = ap.parse_args()
+    base = str(Path(a.base).resolve()) if a.base else ""
+    out, started = (a.out / a.name).resolve(), time.monotonic()
+    shutil.rmtree(out, ignore_errors=True)  # готовый отчёт прошлой пробы сканер взял бы вместо прогона
+    out.mkdir(parents=True)
+    log = out / "scan.log"
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, open(log, "w", encoding="utf-8") as f:
+        sys.stdout.flush()
+        keep = os.dup(1), os.dup(2)
+        os.dup2(f.fileno(), 1), os.dup2(f.fileno(), 2)
+        try:
+            code = scan(a.name, a.root.resolve(), Path(tmp).resolve(), base, out, a.cache.resolve(), a.fast)
+        finally:
+            sys.stdout.flush(), sys.stderr.flush()
+            os.dup2(keep[0], 1), os.dup2(keep[1], 2)
+    text, path = log.read_text(encoding="utf-8", errors="replace"), out / RELEASE / "report.json"
+    rep = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    bad = proof(a.name, code, json.loads(Path(base).read_text(encoding="utf-8")) if base else {}, rep, text)
+    if bad or a.name == "base":
+        print("\n".join(x[:300] for x in text.splitlines() if not re.match(r" +(ошибка|мелочь|улучшение)", x)))
+    for x in re.findall(r"(?m)^(?:Версия|Проверено не всё|Нестабильно|Принято).*", text):
+        print(" ", x[:300])
+    print(f"=== {a.name}: код {code}, ждали {CASES[a.name][0]}, {time.monotonic() - started:.0f} с: {'; '.join(bad) or 'как ожидалось'}", flush=True)
+    return bool(bad)
+
+
+if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")
+    if sys.argv[1:2] == ["--proxy"]:
+        sys.exit(proxy(sys.argv[2], int(sys.argv[3]), sys.argv[4:]))
+    if sys.argv[1:2] == ["--list"]:
+        sys.exit(print("\n".join(CASES)))
+    sys.exit(main())
