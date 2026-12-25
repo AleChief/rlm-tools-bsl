@@ -38,7 +38,7 @@ from rlmmap import (  # noqa: E402
     stands,
     sweep,
 )
-from rlmmap.lab import Answer, Lab, fields, norm, shape, unread  # noqa: E402
+from rlmmap.lab import Answer, Lab, fields, norm, plain, shape, unread  # noqa: E402
 from rlmmap.server import Down, Server, clean_env, command  # noqa: E402
 from rlmmap.whole import ALIKE, _profile, same, whole  # noqa: E402
 
@@ -65,7 +65,7 @@ def rep(version: str, *found: dict) -> dict:
     schema = {"t": {"description": "", "required": ["q"], "params": params}}
     answer = {"tool": "t", "args": {}, "stand": "cf", "answer": "{}", "fields": ["rows", "rows[].line", "rows[].path"]}
     head = {"version": version, "calls": 1, "seconds": 1, "schema": schema, "answers": {"cf t()": answer}}
-    head |= {"answered": ["cf t()"], "refused": {}, "blank": {}, "used": {}, "bare": {}, "static": {}}
+    head |= {"answered": ["cf t()"], "refused": {}, "blank": {}, "used": {}, "bare": {}, "took": {}, "static": {}}
     return {**head, "checks": [check("server.alive"), *found]}
 
 
@@ -128,6 +128,13 @@ class Stops(unittest.TestCase):
         self.drop("t.tz.type")
         self.assertEqual(set(self.why()), {"schema.t.tz"})
 
+    def test_lost_value_hides_no_other_param(self) -> None:
+        """Без одного значения обязательного параметра инструмент работает: проверка другого параметра не исчезает."""
+        for r, some in ((self.old, ["a", "b"]), (self.new, ["a"])):
+            r["schema"]["t"]["params"]["q"]["enum"] = some
+        self.drop("t.tz.type")
+        self.assertEqual(set(self.why()), {"schema.t.q", "t.tz.type"})
+
     def test_tool_gone_is_named_once(self) -> None:
         self.new["schema"] = {}
         self.drop("t.tz.type")
@@ -153,8 +160,86 @@ class Stops(unittest.TestCase):
         self.assertEqual(self.why(), {}, "новое значение никому не мешает")
         now["enum"] = ["a"]
         self.assertEqual(self.why(), {"schema.t.tz": "больше не принимает: b"})
-        was["enum"] = []
-        self.assertEqual(self.why(), {"schema.t.tz": "принимает только значения из списка"}, "раньше годилось любое")
+        was["enum"], now["enum"] = [], ["a", "b"]
+        self.assertEqual(self.why(), {}, "чужое значение могли отклонять и раньше")
+        self.assertIn(
+            "t.tz: появился список значений: a, b", report.summary(self.new, report.compare(self.new, self.old))
+        )
+        self.old["took"] = {"t.tz": ["a", "в"]}
+        self.assertEqual(self.why(), {"schema.t.tz": "больше не принимает: в"}, "прошлая версия это значение приняла")
+        now["enum"].append(report.LIKE + "^[а-я]$")
+        self.assertEqual(self.why(), {})
+        was["enum"], now["enum"] = ["a"], []
+        self.assertEqual(self.why(), {}, "теперь подходит любая строка")
+
+    def test_type_of_a_param(self) -> None:
+        """Тип стал шире - вызовы работают, стал уже - часть перестанет."""
+        text, some = {"type": "string"}, {"type": "array", "items": {"type": "string"}}
+        for was, now, stop in (
+            (text, {"anyOf": [text, some, {"type": "null"}]}, False),
+            ({"anyOf": [text, some]}, text, True),
+            ({"anyOf": [some, text]}, {"anyOf": [text, some]}, False),
+            ({"type": "integer"}, {"type": "number"}, False),
+            (some, {"type": "array"}, False),
+            ({"type": "array"}, some, True),
+            (text, {}, False),
+            ({"type": ["string", "null"], "enum": ["a"]}, {"oneOf": [{"const": "a"}, {"const": None}]}, False),
+        ):
+            for r, s in ((self.old, was), (self.new, now)):
+                r["schema"]["t"]["params"]["tz"].update(type=report.kind(s), enum=report.enum(s))
+            with self.subTest(was=was, now=now):
+                self.assertEqual(self.why(), {"schema.t.tz": "изменилось: тип"} if stop else {})
+
+    def test_enum_inside(self) -> None:
+        """Список виден и в ветвях anyOf, и по ссылке. Если хоть одна ветвь берёт любую строку, списка нет."""
+        some, text, null = {"type": "string", "enum": ["a", "b"]}, {"type": "string"}, {"type": "null"}
+        link = {"$ref": "#/$defs/more"}
+        for s, want in (
+            ({"anyOf": [some, null]}, ["a", "b"]),
+            ({"anyOf": [some, link]}, ["a", "b", "c"]),
+            ({**link, "default": "c"}, ["c"]),
+            ({"allOf": [link], "default": "c"}, ["c"]),
+            ({"oneOf": [{"const": "a"}, {"const": "b"}, null]}, ["a", "b"]),
+            ({"type": "array", "items": link}, ["c"]),
+            ({"anyOf": [some, text]}, []),
+            ({"anyOf": [some, {"type": "array", "items": text}]}, []),
+            ({"type": "string", "pattern": "^#"}, []),
+            ({"type": "integer"}, []),
+            (text, []),
+            ({}, []),
+        ):
+            with self.subTest(s):
+                self.assertEqual(report.enum(plain(s, {"more": {"enum": ["c"]}})), want)
+
+    def test_accepted_values(self) -> None:
+        """С новым списком сверяются значения из удачных вызовов. Заведомо негодное среди них не нужно."""
+        lab = Lab([])
+        fake = mock.Mock(alive=lambda: False)
+        fake.tool = lambda _, args: (False, '{"error": "нет"}' if args.get("effort") == "max" else "{}")
+        server_checks.tools(lab, fake, "дом")
+        self.assertEqual(lab.took["rlm_start.effort"], {"auto", "low", "medium", "high"})
+        self.assertIn("код", lab.took["rlm_start.domains"])
+        self.assertIn("<каталог>", lab.took["rlm_start.path"])
+
+    def test_accepted_change_hides_only_its_own_refusals(self) -> None:
+        """Параметр убран намеренно. Отказ с ним - следствие, а отказ или пустота без него - другая поломка."""
+        plain, given = "cf t(q='1')", "cf t(q='1', tz='a')"
+        self.old["answered"] = [plain, given]
+        full = copy.deepcopy(self.new["schema"])
+        for name, schema, refused, blank, want in (
+            ("tz", {"params": {"q": full["t"]["params"]["q"]}}, [given], [], set()),
+            ("tz", {"params": {"q": full["t"]["params"]["q"]}}, [given, plain], [], {plain}),
+            ("tz", {"params": {"q": full["t"]["params"]["q"]}}, [given], [plain], {plain}),
+            ("tz", {"required": ["q", "tz"]}, [plain], [], set()),
+            ("tz", {"required": ["q", "tz"]}, [plain, given], [], {given}),
+            ("", None, [plain, given], [], set()),
+        ):
+            self.new["schema"] = {"t": {**full["t"], **schema}} if schema else {}
+            self.new["refused"], self.new["blank"] = dict.fromkeys(refused, "сбой"), dict.fromkeys(blank, "[]")
+            entry = {"id": f"schema.t.{name}".rstrip("."), "baseline": "1.0.0", "reason": "так надо"}
+            with self.subTest(schema, refused=refused, blank=blank):
+                self.assertEqual(set(self.why(entry)), {f"call.{k}" for k in want})
+                self.assertEqual(set(self.new["verdict"]["accepted"]), {entry["id"]})
 
     def test_field_gone(self) -> None:
         answer = self.new["answers"]["cf t()"]
@@ -1237,6 +1322,56 @@ class Files(unittest.TestCase):
             for v, ok in ((good, True), *((x, False) for x in wrong)):
                 with self.subTest(tool, v=v):
                     self.assertEqual(sweep.look(Answer(tool, args, "cf", json.dumps(v))) == ([], []), ok)
+
+    def test_cut_answer_is_a_part_of_the_full_one(self) -> None:
+        """Ответ с limit сверяется с ответом на тот же вызов без него: записи те же, и ни одна не повторена."""
+        row = lambda n, **kw: {"target": n, "reason": "method_missing", **kw}  # noqa: E731
+        every = {"issues": [row("А"), row("Б"), row("Б", reason="другая")], "total": 3, "shown": 3}
+        cut = lambda *x, **kw: {**every, "issues": [*x], "shown": len(x), "truncated": True, **kw}  # noqa: E731
+        for part, ok in (
+            (cut(row("А"), row("Б")), True),
+            (cut(row("А", score=1), row("Б")), True),
+            (cut(row("А"), row("А")), False),
+            (cut(row("А"), row("В")), False),
+            (cut(row("А"), row("А", reason="другая")), False),
+            (cut(row("А"), row("Б"), total=4), False),
+        ):
+            with self.subTest(part):
+                self.assertEqual(sweep.beyond(part, every) == [], ok)
+                self.assertEqual(sweep.beyond(part, every["issues"]) == [], ok and part["total"] == 3)
+        lab = Lab([])
+        lab.stands["cf"] = mock.Mock()
+        lab.stands["cf"].session.show = lambda e: json.dumps([{"role_name": "Чужая" if "limit" in e else "Менеджер"}])
+        lab.call("find_roles", {"object_name": "Склады", "details_limit": 0})
+        sweep.known_names(lab)
+        self.assertEqual([c["id"] for c in lab.checks if c["status"] == "fail"], ["rows.find_roles"])
+
+    def test_counted_lines_are_compared_with_the_files(self) -> None:
+        """Список файлов обрезан и по сумме не сходится, поэтому каждая его строка сверяется с самим файлом."""
+        a, b = "CommonModules/Цены/Ext/Module.bsl", effects.CALLS
+        size = lambda p: sum("экспорт" in x.lower() for x in rows.TEXTS[p].split("\n"))  # noqa: E731
+        near = [n for p in rows.METHODS if p in rows.FILES and (n := size(p))]
+        top = [{"file": p, "count": size(p)} for p in (a, b)]
+        good = {"top": top, "groups": [], "occurrences": sum(near), "files_matched": len(near)}
+        good["extensions_included"] = False
+        for v, ok in (
+            (good, True),
+            ({**good, "top": [top[0], top[0]]}, False),
+            ({**good, "top": [top[0], {**top[1], "count": top[1]["count"] + 1}]}, False),
+            ({**good, "groups": [{"key": "Documents", "count": 1000}]}, False),
+            ({**good, "occurrences": sum(near) + 1}, False),
+        ):
+            answer = Answer("count_matches", {"pattern": "Экспорт", "top": 2}, "cf", json.dumps(v))
+            with self.subTest(v):
+                self.assertEqual(sweep.look(answer) == ([], []), ok)
+        line = {"file": a, "line": 3, "text": rows.line_of(a, 3)}
+        for found, ok in (([line], True), ([line, line], False)):
+            answer = Answer("grep_read", {"pattern": "а", "max_files": 1}, "cf", json.dumps({"matches": {a: found}}))
+            self.assertEqual(sweep.look(answer) == ([], []), ok)
+        for word, flag, ok in (("Deny", False, True), ("Deny", True, False), ("Allow", True, False)):
+            v = {"document": "Черновик", "posting": word, "is_postable": flag}
+            answer = Answer("find_register_movements", {"document_name": "Черновик"}, "cf", json.dumps(v))
+            self.assertEqual(sweep.look(answer) == ([], []), ok)
 
     def test_twin_is_described_right(self) -> None:
         """Из двух одноимённых объектов назван один: это известная ошибка, а сведения о нём всё равно сверяются."""

@@ -471,7 +471,7 @@ def odd(v: Any, path: str = "", cut_top: bool = False) -> list[str]:
 def _odd(v: Any, path: str, cut_top: bool, key: str, known: int) -> list[str]:
     """known: какой из SEEN сверять модули. Он один на весь ответ: карта, верная наполовину, неверна."""
     if isinstance(v, list):
-        old = not key or key in names.FIELDS  # в новом поле одинаковые записи могут быть верны
+        old = key in names.FIELDS or not names.WORD.fullmatch(key)  # в новом поле одинаковые записи могут быть верны
         many = Counter(
             json.dumps(x, ensure_ascii=False, sort_keys=True) for x in v if key in ONCE or old and isinstance(x, dict)
         )
@@ -626,6 +626,23 @@ def partial(a: Answer) -> list[str]:
             want = [name, name, a.args.get("depth", 2), a.args.get("direction", "callers"), len(a.v["tree"])]
             got = [a.v["root"], first, a.v["depth"], a.v["direction"], a.v["visited"]]
             bad += [f"{x}, а должно быть {y}" for x, y in zip(got, want) if x != y]
+        if a.tool == "count_matches":
+            word = a.args["pattern"] if a.args.get("regex") else re.escape(a.args["pattern"])
+            seek = re.compile(word, re.I if a.args.get("ignore_case", True) else 0).search
+            kind, at = "." + a.args.get("file_types", "bsl"), a.args.get("path", "")
+            near = [p for p in TEXTS if p.endswith(kind) and p.startswith(at)]
+            near = [p for p in near if p in FILES or a.v["extensions_included"]]
+            want = {p: n for p in near if (n := sum(bool(seek(x)) for x in TEXTS[p].split("\n")))}
+            bad += [f"строк не {x['count']}: {x['file']}" for x in a.v["top"] if want.get(x["file"]) != x["count"]]
+            if (a.v["files_matched"], a.v["occurrences"]) != (len(want), sum(want.values())):
+                bad.append(f"строк найдено {a.v['occurrences']}, в эталоне {sum(want.values())}")
+            by = {"category": lambda p: owner(p)[0], "file": str}.get(a.args.get("group_by", "category"))
+            sums = {k: sum(n for p, n in want.items() if by(p) == k) for k in map(by, want)} if by else {}
+            bad += [f"группа не та: {x}" for x in a.v["groups"] if by and sums.get(x["key"]) != x["count"]]
+        if "is_postable" in a.v:
+            word = re.findall(r"<Posting>(\w+)<", TEXTS[f"Documents/{a.args['document_name']}.xml"])[0]
+            if (a.v.get("posting", word), a.v["is_postable"]) != (word, word == "Allow"):
+                bad.append(f"проведение не то: {a.v.get('posting')}, {a.v['is_postable']}")
         if a.tool == "find_references_to_object" and "Контрагенты" not in str(a.args):  # там ссылка есть дважды: TWICE
             rows = [json.dumps(x, sort_keys=True) for x in a.v["references"]]
             bad += ["повтор ссылки"] * (len(rows) > len(set(rows)))

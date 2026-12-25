@@ -32,16 +32,17 @@ dimensions direction document document_journal_content dynamic_name edge_type el
 end_line enum_values_for_typed_refs erp_mechanisms error event event_subscription_source event_subscriptions exact
 exchange_plan_content excluded_rights exports exports_count expression ext_line ext_module_path extension_file
 extension_method extension_modules extension_name extension_purpose extension_roots_accounted extension_roots_total
-extensions_included external_connection failed_extension_files failed_extension_roots failed_files file
+extensions_included external_connection failed_extension_files failed_extension_roots failed_files file files files_matched
 filter_criterion_content filter_criterion_type flag_covered flags_available flow form_attribute_type form_event
 form_item form_main_table form_name form_query forms found from functional_option_content functional_options global
 granted_via group_by groups groups_returned groups_total handler handler_module handler_procedure handlers has_more
 header_comment header_truncated http_method interval is_custom is_export is_extension is_folder is_postable issues
 item_code item_name item_synonym items key kind kind_filter_applied kinds_unavailable launches level line
 linked_object loc location main main_table manager manager_calls manager_tables match matched_objects matched_refs
-matched_sets matched_types matched_via max_nesting member meta metadata method_missing method_name methods
+matched_sets matched_types matched_via matches max_nesting member meta metadata method_missing method_name methods
 modifications module_calls module_name module_path module_type modules modules_analyzed modules_scanned name namespace
-not_checked object object_name object_type objects_returned offset operations orphan_methods outline overrides owner
+not_checked object object_name object_type objects_returned occurrences offset operations orphan_methods outline overrides
+owner
 owner_ref params path posting predefined predefined_characteristic_type predefined_items prefix_source prefixes_used
 presentation presentation_source print_forms privileged procedure procedure_name procedures procedures_count
 properties query query_text raw_content read_status_complete reason ref ref_kind ref_object references region regions
@@ -51,12 +52,15 @@ root_url runtime_filtered scanned_extension_files scope sections server server_c
 source_kind source_name source_path source_root source_type source_type_sets source_types standard_objects status
 structure subscriptions subsystem_content subsystems subsystems_found summary synonym tables tabular_sections target
 target_hint target_method target_method_line target_owner template template_query template_type templates text
-text_preview to total total_extensions total_lines total_main total_objects total_procedures total_writers totals tree
+text_preview to top total total_extensions total_lines total_main total_objects total_procedures total_writers totals tree
 triggers truncated truncated_targets ts_name type types undeclared_code_registers unique_extensions unique_methods
 unique_object_methods unique_objects universal unknown unknown_receiver unqualified unresolved usages use used_in
 used_in_suffix value_methods value_type values via visited with_text writers xml_options xml_total
 """.split()
 )
+
+
+WORD = re.compile(r"[a-z_][a-z0-9_]*")  # ключ не такого вида - сами данные: имя объекта или файла
 
 
 def path(p: str) -> str:
@@ -89,7 +93,7 @@ def value(v: Any) -> Any:
         return {
             re.sub(r"^cfg:", "", k): value(x)
             for k, x in v.items()
-            if (k in FIELDS or not re.fullmatch(r"[a-z_][a-z0-9_]*", k))  # иначе ключ - сами данные: имя объекта
+            if (k in FIELDS or not WORD.fullmatch(k))  # иначе ключ - сами данные: имя объекта
             and not (k == "line" and _xml_line(v))
             and not (k in ("path", "file") and _xml_line(v))
         }

@@ -39,8 +39,9 @@ def run(lab: Lab, venv: Path, box: Path) -> None:
 
 
 def tools(lab: Lab, s: Server, root: str) -> None:
-    def call(tool: str, keep: bool = True, **args: Any) -> tuple[bool, Any, dict]:
-        """keep: запомнить ответ для сравнения версий. Опрос состояния не запоминается: он зависит от скорости."""
+    def call(tool: str, keep: bool = True, wrong: bool = False, **args: Any) -> tuple[bool, Any, dict]:
+        """keep: запомнить ответ для сравнения версий. Опрос состояния не запоминается: он зависит от скорости.
+        wrong: значение заведомо негодное. Если его приняли, это ошибка, и требовать того же потом нельзя."""
         bad, text = s.tool(tool, args)
         v = answer(text)
         show = {k: "<каталог>" if x == root else x for k, x in args.items()}
@@ -48,6 +49,9 @@ def tools(lab: Lab, s: Server, root: str) -> None:
             lab.count += 1
             for p in args:
                 lab.used[tool, p] = lab.used.get((tool, p), 0) + 1
+            for p, x in show.items() if not (wrong or bad or "error" in v) else ():
+                near = {norm(i)[:200] for i in (x if isinstance(x, list) else [x]) if isinstance(i, str)}
+                lab.took.setdefault(f"{tool}.{p}", set()).update(near)
         about = {"tool": tool, "args": show, "code": json.dumps({"tool": tool, "arguments": show}, ensure_ascii=False)}
         key = "mcp " + re.sub(r'("(?:session_id|sid)": )"[^"]+"', r'\1"…"', about["code"])
         if keep and key not in lab.snap:
@@ -66,7 +70,7 @@ def tools(lab: Lab, s: Server, root: str) -> None:
         cause: str = "server-wrong",
         **args: Any,
     ) -> Any:
-        bad, v, about = call(tool, **args)
+        bad, v, about = call(tool, wrong=cause == "bad-value", **args)
         try:
             ok = bool(test(v))
         except Exception:  # неожиданный вид ответа и есть сбой
@@ -173,6 +177,8 @@ def tools(lab: Lab, s: Server, root: str) -> None:
         domains=[],
         effort="low",
     )
+    for level in ("auto", "medium", "high", "max"):  # остальные годные: новый список обязан их вместить
+        call(ST, keep=False, **start, domains=[], effort=level)
     check(
         "start.effort.bad",
         "Неверный effort не принят молча",

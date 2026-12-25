@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import datetime
 import json
 import platform
@@ -49,7 +50,7 @@ def unfit(rep: Any) -> str:
     if not isinstance(rep, dict):
         return "это не отчёт сканера"
     parts = {"checks": list, "answers": dict, "schema": dict, "answered": list, "refused": dict, "used": dict}
-    parts |= {"bare": dict, "static": dict, "version": str, "blank": dict}
+    parts |= {"bare": dict, "static": dict, "version": str, "blank": dict, "took": dict}
     if bad := [k for k, kind in parts.items() if not isinstance(rep.get(k), kind)]:
         return f"нет или не того вида {', '.join(bad)}"
     try:
@@ -131,6 +132,7 @@ def build(
         "static": static,
         "used": {n: sorted(p for t, p in lab.used if t == n) for n in sorted({t for t, _ in lab.used})},
         "bare": {n: sorted(p for t, p in lab.bare if t == n) for n in sorted({t for t, _ in lab.bare})},
+        "took": {k: sorted(x) for k, x in sorted(lab.took.items())},
         "checks": sorted(lab.checks, key=lambda c: c["id"]),
         "answers": lab.snap,
         "answered": sorted(k for k, a in lab.calls.items() if not a.error and a.v not in ([], {}, "", None)),
@@ -148,17 +150,65 @@ def default_at(c: dict[str, Any], static: dict[str, Any]) -> str | None:
     )
 
 
+JSON = {str: "string", bool: "boolean", int: "integer", float: "number", type(None): "null"}
+
+
 def kind(s: dict[str, Any]) -> str:
-    t = s.get("type") or next((x.get("type") for x in s.get("anyOf", []) if x.get("type") != "null"), None) or "любой"
-    if isinstance(t, list):
-        t = next((x for x in t if x != "null"), "любой")
-    if t == "array":
-        return f"array<{kind(s.get('items') or {})}>"
-    return t
+    """Что принимает параметр. Несколько типов - через черту: array<string>|string."""
+    t = s.get("type") or [JSON.get(type(v), "любой") for v in s.get("enum") or ([s["const"]] if "const" in s else [])]
+    t = [t] if isinstance(t, str) else t
+    t = t or [x for some in s.get("anyOf") or s.get("oneOf") or [] for x in split(kind(some))]
+    every = {f"array<{kind(s.get('items') or {})}>" if x == "array" else x for x in t}
+    return "|".join(sorted(every - {"null"} or every)) or "любой"
+
+
+def split(types: str) -> list[str]:
+    return re.split(r"\|(?![^<]*>)", types)
+
+
+def accepts(new: str, old: str) -> bool:
+    """Новый тип принимает всё, что принимал старый."""
+
+    def covers(n: str, o: str) -> bool:
+        inner = n.startswith("array<") and o.startswith("array<") and accepts(n[6:-1], o[6:-1])
+        return inner or n in (o, "любой") or (n, o) == ("number", "integer")
+
+    return all(any(covers(n, o) for n in split(new)) for o in split(old))
+
+
+LIKE = "по образцу "
+
+
+def listed(s: Any) -> list[Any] | None:
+    """Какие строки принимает схема: значения и образцы. None - любую, пустой список - никакую."""
+    if not isinstance(s, dict):
+        return None
+    if "enum" in s or "const" in s:
+        return [v for v in s.get("enum", [s.get("const")]) if v is not None]
+    t = [s["type"]] if isinstance(s.get("type"), str) else s.get("type") or []
+    if t and not {"string", "array"} & {*t}:
+        return []
+    if some := s.get("anyOf") or s.get("oneOf"):
+        got = [listed(x) for x in some]
+        return None if None in got else list(dict.fromkeys(v for x in got for v in x or ()))
+    if "string" not in t and "array" in t:
+        return listed(s.get("items") or {})
+    return [LIKE + s["pattern"]] if "pattern" in s and "array" not in t else None
 
 
 def enum(s: dict[str, Any]) -> list[Any]:
-    return s.get("enum") or (s.get("items") or {}).get("enum") or []
+    """Список значений, в том числе из ветвей anyOf. Пусто - списка нет или годится и любая другая строка."""
+    got = listed(s) or []
+    return got if any(not str(v).startswith(LIKE) for v in got) else []
+
+
+def fits(v: Any, among: list[Any]) -> bool:
+    """Значение есть в списке или подходит под образец из него."""
+    likes = [x.removeprefix(LIKE) for x in among if str(x).startswith(LIKE)]
+    try:
+        return v in among or isinstance(v, str) and any(re.search(x, v) for x in likes)
+    except re.error:  # образец записан не так, как принято в Python: судить не берёмся
+        return True
 
 
 # ─────────────────────────── сравнение версий ───────────────────────────────
@@ -204,7 +254,7 @@ def confirm(rep: dict[str, Any], again: dict[str, Any], base: dict[str, Any] | N
     rep["answered"] = sorted({*rep.get("answered", ()), *again.get("answered", ())})
     rep["refused"] = {k: x for k, x in rep.get("refused", {}).items() if k in again.get("refused", ())}
     rep["blank"] = {k: x for k, x in rep.get("blank", {}).items() if k in again.get("blank", ())}
-    for k in ("used", "bare"):
+    for k in ("used", "bare", "took"):
         x, y = rep.get(k, {}), again.get(k, {})
         rep[k] = {t: sorted({*x.get(t, ()), *y.get(t, ())}) for t in sorted({*x, *y})}
     for key, a in rep["answers"].items():
@@ -293,24 +343,31 @@ def schema_changes(a: dict[str, Any], b: dict[str, Any]) -> list[dict[str, Any]]
                         "bad": (worked is None or p in worked)
                         if not n
                         else p in y["required"] and p not in {*(worked or ()), *b.get("bare", {}).get(t, ())},
+                        "need": bool(n),
                     }
                 )
             else:
                 for key, title in (("type", "тип"), ("enum", "список значений"), ("description", "описание")):
                     if m[key] != n[key]:
-                        lost = [v for v in m["enum"] if v not in n["enum"]] if key == "enum" and n["enum"] else []
-                        closed = key == "enum" and not m["enum"]  # годилось любое значение, остался список
+                        # Не было списка - ещё не значит, что годилось любое значение: чужое могли отклонять и раньше.
+                        # Поэтому к прежнему списку добавлено то, что прошлая версия приняла.
+                        had = [v for v in m["enum"] if not str(v).startswith(LIKE)]
+                        had += a.get("took", {}).get(f"{t}.{p}", [])
+                        lost = [v for v in had if not fits(v, n["enum"])] if key == "enum" and n["enum"] else []
                         what = f"изменилось: {title}"
                         if lost:
-                            what = "больше не принимает: " + ", ".join(map(str, lost))
-                        elif closed:
-                            what = "принимает только значения из списка"
+                            what = "больше не принимает: " + ", ".join(dict.fromkeys(map(str, lost)))
+                        elif key == "enum" and not m["enum"]:
+                            what = "появился список значений: " + ", ".join(map(str, n["enum"]))
                         schema.append(
                             {
                                 "tool": t,
                                 "param": p,
                                 "what": what,
-                                "bad": key == "type" and hurt("used", p) or closed or bool(lost),
+                                "bad": key == "type"
+                                and (worked is not None or not accepts(n[key], m[key]))
+                                and hurt("used", p)
+                                or bool(lost),
                                 "old": m[key],
                                 "new": n[key],
                             }
@@ -323,6 +380,7 @@ def schema_changes(a: dict[str, Any], b: dict[str, Any]) -> list[dict[str, Any]]
                         "param": p,
                         "what": "стал обязательным" if p in y["required"] else "больше не обязателен",
                         "bad": p in y["required"] and hurt("bare", p),
+                        "need": True,
                     }
                 )
         if x["description"] != y["description"]:
@@ -358,7 +416,9 @@ def compare(new: dict[str, Any], old: dict[str, Any]) -> dict[str, Any]:
     whole = {
         s["tool"]
         for s in schema
-        if s["bad"] and ("param" not in s or s["param"] in new["schema"][s["tool"]]["required"])
+        if s["bad"]
+        and ("param" not in s or s["param"] in new["schema"][s["tool"]]["required"])
+        and not isinstance(s.get("new"), list)  # пропало значение, а с другими инструмент работает
     }
     changed = {(s["tool"], s["param"]) for s in schema if s["bad"] and "param" in s}
     eased = {
@@ -379,17 +439,25 @@ def compare(new: dict[str, Any], old: dict[str, Any]) -> dict[str, Any]:
         and (c.get("tool"), c.get("param")) not in changed
     ]
     seen = {f"{c['stand']} {c['call']['code']}" for c in (b[i] for i in out["regressed"]) if "stand" in c}
-    broken = {s["tool"] for s in schema if s["bad"]}
+
+    def due(k: str) -> bool:
+        """Отказ вызван самой правкой схемы: инструмента нет, передан убранный параметр, не передан новый обязательный."""
+        call: Any = ast.parse(k.partition(" ")[2], mode="eval").body
+        near = [s for s in schema if s["bad"] and s["tool"] == call.func.id]
+        given = {x.arg for x in call.keywords}
+        return any("param" not in s or (s["param"] in given) != s.get("need", False) for s in near)
+
     # Раньше не нашлось ничего, а теперь отказ: верно, если он называет то, о чём спросили.
     named = lambda k, x: any(v in x for v in re.findall(r"'([^']+)'", k))  # noqa: E731
     was = {k for k, x in old.get("blank", {}).items() if x != "null"}
-    gone = {k: f"отказ: {x}" for k, x in new.get("refused", {}).items() if k not in was or not named(k, x)}
+    gone = {
+        k: f"отказ: {x}" for k, x in new.get("refused", {}).items() if (k not in was or not named(k, x)) and not due(k)
+    }
     gone |= {k: "ответ пуст" for k in new.get("blank", {}) if k not in old.get("blank", {})}
     refused = [
-        {"id": f"call.{k}", "tool": t, "what": x}
+        {"id": f"call.{k}", "tool": k.split(" ")[1].partition("(")[0], "what": x}
         for k, x in gone.items()
         if (k in old.get("answered", ()) or k in was) and k not in seen
-        if (t := k.split(" ")[1].partition("(")[0]) not in broken
     ]
     answers = []
     for key in sorted(set(old["answers"]) & set(new["answers"])):
@@ -458,6 +526,8 @@ def summary(rep: dict[str, Any], diff: dict[str, Any] | None) -> str:
             tools[k] = tools.get(k, 0) + 1
         for k, v in sorted(tools.items(), key=lambda x: -x[1]):
             lines.append(f"  отвалилось  {k}: {v}")
+        fresh = [s for s in diff["schema"] if s["what"].startswith("появился список")]
+        lines += [f"  в схеме     {s['id'].removeprefix('schema.')}: {s['what']}" for s in fresh]
     said = lambda i: next((x.strip()[:200] for x in by.get(i, {}).get("actual", "").splitlines() if x.strip()), "")  # noqa: E731
     for i in verdict["down"]:
         lines.append(f"  сервер упал  {i}: {said(i) or 'причина не названа'}. {by[i].get('note', '')}".rstrip())

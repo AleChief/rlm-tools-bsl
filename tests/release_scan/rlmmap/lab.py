@@ -104,6 +104,22 @@ def code(tool: str, args: dict[str, Any]) -> str:
     return f"{tool}(" + ", ".join(f"{k}={v!r}" for k, v in args.items()) + ")"
 
 
+def plain(s: Any, defs: dict[str, Any], deep: int = 6) -> Any:
+    """Описание параметра без ссылок: на месте $ref стоит само определение."""
+    if not isinstance(s, dict) or not deep:
+        return s
+    if "$ref" in s:
+        return plain(
+            {**defs.get(s["$ref"].rsplit("/", 1)[-1], {}), **{k: v for k, v in s.items() if k != "$ref"}},
+            defs,
+            deep - 1,
+        )
+    if len(s.get("allOf") or ()) == 1:  # так ссылку с описанием рядом записывает старый pydantic
+        return plain({**s["allOf"][0], **{k: v for k, v in s.items() if k != "allOf"}}, defs, deep - 1)
+    some = {k: [plain(x, defs, deep - 1) for x in s[k]] for k in ("anyOf", "oneOf") if k in s}
+    return {**s, **some, **({"items": plain(s["items"], defs, deep - 1)} if "items" in s else {})}
+
+
 SIGNATURE, PARAM = r"(\w+)\((.*?)\)\s*(?:->|#|$)", r"(\w[\w|]*)(?:=((?:'[^']*'|[^,])+))?(?:,\s*|$)"
 
 
@@ -145,6 +161,7 @@ class Lab:
         self.snap: dict[str, dict[str, Any]] = {}
         self.used: dict[tuple[str, str], int] = {}  # параметр передан в удачном вызове
         self.bare: set[tuple[str, str]] = set()  # удачный вызов обошёлся без него
+        self.took: dict[str, set[str]] = {}  # инструмент.параметр → строки, принятые в удачных вызовах
         self.crashes: list[Answer] = []
         self.lock = threading.Lock()
         self.fallen: list[str] = []  # процессы, которые упали или зависли
@@ -160,7 +177,7 @@ class Lab:
             s = x.get("inputSchema", {})
             self.schema[x["name"]] = {
                 "description": x.get("description") or "",
-                "params": s.get("properties", {}),
+                "params": {p: plain(x, s.get("$defs", {})) for p, x in s.get("properties", {}).items()},
                 "required": s.get("required", []),
                 "write": x["name"] in ("rlm_index", "rlm_projects"),
             }

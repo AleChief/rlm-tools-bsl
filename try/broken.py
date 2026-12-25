@@ -29,6 +29,9 @@ CASES = {
     "param": (1, [], "schema.rlm_start.effort"),
     "helper_param": (1, [], "schema.find_attributes.object_name"),
     "enum": (1, [], "schema.rlm_execute.detail_level"),
+    "enum_null": (1, [], "schema.rlm_help.category"),
+    "list_new": (0, [], "rlm_start.effort: появился список значений"),
+    "list_lost": (1, [], "schema.rlm_start.effort"),
     "tool": (1, [], "schema.rlm_help"),
     "helper": (1, [], "schema.find_path"),
     "type": (1, [], "schema.rlm_start.max_llm_calls"),
@@ -42,6 +45,7 @@ CASES = {
     "param_once": (0, [], "Нестабильно, в одном прогоне из двух  schema.rlm_start.effort"),
     "field_once": (0, [], "Нестабильно, в одном прогоне из двух  field.find_path._meta.visited_cap"),
     "accepted": (0, [], "Принято намеренно  schema.rlm_start.effort"),
+    "accepted_other": (1, [], "call.cf find_attributes()"),
     "no_version": (3, ["--baseline", "0.0.1"], "Сравнить не с чем"),
     "no_network": (3, ["--baseline", ""], "Сравнить не с чем"),
     "previous": (0, ["--baseline", "1.52.0"], "По сравнению с 1.52.0: отвалилось 0"),
@@ -55,9 +59,9 @@ CASES = {
     "bad_release": (4, ["--release", "0.0.1"], "Не удалось поставить"),
 }
 # что посредник портит и только ли в первом прогоне
-SPOILS = {"killed_once", "hung", "slow", "no_start", "edt_down", "http_once", "param", "helper_param", "enum", "tool", "helper", "type", "field", "empty", "wrong", "stranger", "owner", "extra", "noise", "param_once", "field_once", "accepted"}
+SPOILS = {"killed_once", "hung", "slow", "no_start", "edt_down", "http_once", "param", "helper_param", "enum", "tool", "helper", "type", "field", "empty", "wrong", "stranger", "owner", "extra", "noise", "param_once", "field_once", "accepted", "enum_null", "list_new", "list_lost", "accepted_other"}
 # помощники, чьи ответы он портит
-SPOILED = {"find_path", "find_exports", "find_enum_values", "search_objects", "search_methods", "find_exchange_plan_content"}
+SPOILED = {"find_path", "find_exports", "find_enum_values", "search_objects", "search_methods", "find_exchange_plan_content", "find_attributes"}
 
 
 # ─────────────────────────── посредник ───────────────────────────
@@ -80,6 +84,10 @@ def spoil(name: str, method: str, helper: str, answer: dict) -> None:
             for x in s.get("anyOf") or [s]:
                 if "enum" in x:
                     x["enum"] = [v for v in x["enum"] if v != "usage"]
+        if name == "enum_null":  # список внутри anyOf, рядом с null
+            next(x for x in by["rlm_help"]["category"]["anyOf"] if "enum" in x)["enum"].remove("navigation")
+        if name in ("list_new", "list_lost"):  # max прошлая версия приняла
+            by["rlm_start"]["effort"]["enum"] = ["auto", "low", "medium", "high"] + ["max"] * (name == "list_new")
         if name == "tool":
             answer["result"]["tools"] = [t for t in tools if t["name"] != "rlm_help"]
     content = (answer.get("result") or {}).get("content")
@@ -93,9 +101,11 @@ def spoil(name: str, method: str, helper: str, answer: dict) -> None:
         rows = v["available_functions"]
         if name == "helper":
             rows = [x for x in rows if not x.startswith("find_path(")]
-        if name == "helper_param":
+        if name in ("helper_param", "accepted_other"):
             rows = [re.sub(r", object_name=''", "", x) if x.startswith("find_attributes(") else x for x in rows]
         v["available_functions"] = rows
+    elif name == "accepted_other" and helper == "find_attributes":  # параметр убран намеренно, но сломан и вызов без него
+        v["stdout"] = "!TypeError: посредник: помощник сломан\n"
     elif helper in SPOILED and v.get("stdout"):
         try:
             x = json.loads(v["stdout"])
@@ -269,8 +279,8 @@ def scan(name: str, root: Path, box: Path, base: str, out: Path, cache: Path, fa
     if name == "no_network":
         release.PYPI = "http://127.0.0.1:9/json"
         release.time = type("T", (), {"sleep": staticmethod(lambda s: None)})
-    if name == "accepted":
-        entry = {"id": "schema.rlm_start.effort", "baseline": RELEASE, "reason": "проба"}
+    if name.startswith("accepted"):
+        entry = {"id": CASES["helper_param" if name == "accepted_other" else "param"][2], "baseline": RELEASE, "reason": "проба"}
         (code / "accepted_changes.json").write_text(json.dumps([entry]), encoding="utf-8")
     argv = ["--release", RELEASE, "--baseline", base or "no", "--out", str(out), "--cache", str(cache)]
     for key, value in zip(*[iter(CASES[name][1])] * 2):
@@ -301,9 +311,13 @@ def proof(name: str, code: int, base: dict, rep: dict, log: str) -> list[str]:
         for i in rep["verdict"]["stops"]:
             t, _, p = i.removeprefix("schema.").partition(".")
             fine = t in base["schema"] and (not p or p in base["schema"][t]["params"]) if i.startswith("schema.") else i in have if i.startswith("field.") else was.get(i) == "pass"
+            if i.startswith("call."):
+                fine = i[5:] not in base["refused"]
             print(f"  останавливает {i}: {rep['verdict']['stops'][i]}; в прошлой версии {'было в порядке' if fine else 'НЕ БЫЛО в порядке'}")
             if not fine:
                 out.append(f"{i} и раньше не проходила")
+            if name == "accepted_other" and "object_name=" in i:
+                out.append(f"{i}: отказ вызвала сама принятая правка")
     if want == 2:
         print("  упало:", rep["verdict"]["down"])
     return out
