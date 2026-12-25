@@ -1,0 +1,73 @@
+name: Release scan
+
+# Один и тот же прогон для двух случаев: выпуск вызывает его до публикации
+# (release.yml), а вручную он строит карту любой версии с PyPI. Карта
+# прикладывается к прогону и тогда, когда нашлась поломка.
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Проверить версию (X.Y.Z), пусто - последнюю"
+        required: false
+        type: string
+      baseline:
+        description: "Сравнить с версией (X.Y.Z), пусто - с предыдущей"
+        required: false
+        type: string
+  workflow_call:
+    inputs:
+      source:
+        description: "Проверить исходники этого коммита, а не версию с PyPI"
+        required: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Scan
+        shell: bash
+        env:
+          SOURCE: ${{ inputs.source }}
+          RELEASE: ${{ inputs.release }}
+          BASELINE: ${{ inputs.baseline }}
+        run: |
+          args=(--out scan)
+          if [ "$SOURCE" = true ]; then
+            args+=(--source .)
+          elif [ -n "$RELEASE" ]; then
+            args+=(--release "$RELEASE")
+          fi
+          if [ -n "$BASELINE" ]; then
+            args+=(--baseline "$BASELINE")
+          fi
+          code=0
+          python3 tests/release_scan/scan.py "${args[@]}" 2>&1 | tee scan.log || code=$?
+          # 3 - ничего не отвалилось, но проверено не всё: чаще всего не с чем
+          # сравнить, например, прошлый выпуск не поставился с PyPI.
+          if [ "$code" = 3 ]; then
+            echo "::warning::Проверено не всё: причина в журнале шага"
+            code=0
+          fi
+          exit "$code"
+
+      - name: Show the summary
+        if: always()
+        shell: bash
+        run: |
+          [ ! -f scan.log ] || { echo '```text'; cat scan.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the map
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-map
+          path: scan
+          if-no-files-found: ignore
+          overwrite: true
