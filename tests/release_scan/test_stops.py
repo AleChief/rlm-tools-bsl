@@ -513,6 +513,14 @@ class TwoRuns(unittest.TestCase):
         report.confirm(one, rep("1.1.0", check("a"), check("b")))
         self.assertEqual(verdict(one, old)[1], {})
 
+    def test_once_broken_in_the_previous_release(self) -> None:
+        """Сбой проверки в одном из прогонов прошлой версии: в новой его нет, и это не потеря."""
+        old = rep("1.0.0", check("a"), check("scanner.crash.f.g.1", **CRASH))
+        report.confirm(old, rep("1.0.0", check("a")))
+        self.assertEqual(old["checks"][-1]["status"], "pass")
+        self.assertEqual(verdict(rep("1.1.0", check("a")), old)[1], {})
+        self.assertEqual(set(verdict(rep("1.1.0"), old)[1]), {"a"})
+
     def test_broken_twice_at_different_lines(self) -> None:
         old, first = rep("1.0.0", check("a")), "scanner.crash.f.norm.1"
         for second, want in (("scanner.crash.f.settle.2", {first}), ("scanner.crash.g.norm.1", set())):

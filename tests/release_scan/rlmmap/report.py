@@ -435,6 +435,7 @@ def compare(new: dict[str, Any], old: dict[str, Any]) -> dict[str, Any]:
         for i, c in a.items()
         if c["status"] == "pass"
         and c["area"] not in QUIET
+        and c["cause"] != "scanner-crash"  # сбой самой проверки, который не повторился: такой строки обычно и нет
         and (i not in b or b[i]["status"] == "skip")
         and i not in eased
         and c.get("tool") not in whole

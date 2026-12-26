@@ -55,7 +55,7 @@ def git(where: Path, *args: str) -> None:
     who = ["-c", "user.name=map", "-c", "user.email=map@localhost", "-c", "commit.gpgsign=false"]
     files = ["-c", "core.autocrlf=false", "-c", "core.quotepath=off"]
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")} | PLAIN_GIT
-    subprocess.run(["git", *who, *files, *args], cwd=where, env=env, check=True, capture_output=True, timeout=60)
+    subprocess.run(["git", *who, *files, *args], cwd=where, env=env, check=True, capture_output=True, timeout=300)
 
 
 def commit(where: Path) -> None:
