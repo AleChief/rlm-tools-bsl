@@ -1,0 +1,22 @@
+name: Git range
+on:
+  push:
+    branches: [ci/git-range]
+permissions:
+  contents: read
+jobs:
+  range:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - shell: bash
+        env: { PYTHONUTF8: '1' }
+        run: |
+          pip install -q . && python try/range.py
