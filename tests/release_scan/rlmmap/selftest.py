@@ -41,7 +41,7 @@ MUST_FAIL = [
     "module.CommonModules/Цены/Module.bsl.методы",
     "module.CommonModules/Цены/Module.bsl.тело",
     "names.find_attributes",
-    "ref.Document.ЗаказПокупателя.Role.Менеджер",
+    "ref.Document.ЗаказПокупателя.все",
     "rows.extract_procedures",
     "whole.jobs",
     "whole.roles",

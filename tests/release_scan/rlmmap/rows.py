@@ -82,6 +82,7 @@ def _regions(text: str) -> dict[str, tuple[int, int]]:
 
 
 METHODS = {p: {x["name"]: x for x in bsltext.methods(t)} for p, t in TEXTS.items() if p.endswith(".bsl")}
+KEYS = {f"{names.path(p)}::{x.lower()}" for p, y in METHODS.items() for x in y}  # так метод назван в графе вызовов
 
 
 def _swallowed(methods: dict[str, Any]) -> dict[str, Any]:
@@ -102,6 +103,7 @@ REGIONS = {p: _regions(TEXTS[p]) for p in METHODS}
 SYNONYMS: dict[str, set[str]] = {}  # имя → синонимы всех, кого так зовут
 TYPES: dict[str, set[tuple[str, ...]]] = {}
 PREDEFINED: dict[str, tuple[str, str]] = {}  # имя → (код, это группа)
+ITEM_TYPES: dict[str, tuple[str, ...]] = {}  # имя предопределённого → типы
 
 
 def _types(v: Any) -> tuple[str, ...]:
@@ -122,16 +124,17 @@ def _collect() -> None:
                     kids["Code"].text or "",
                     kids["IsFolder"].text or "" if "IsFolder" in kids else "false",
                 )
+                kinds = kids["Type"].iter() if "Type" in kids else ()
+                ITEM_TYPES[name] = _types([x.text for x in kinds if tag(x) in ("Type", "TypeSet") and x.text])
             if "Properties" not in kids:
                 continue
             p = {tag(x): x for x in kids["Properties"]}
             name = p["Name"].text or ""
             found = [x.text or "" for x in p["Synonym"].iter() if tag(x) == "content"] if "Synonym" in p else []
             SYNONYMS.setdefault(name, set()).add(found[0] if found else "")
-            types = (
-                [x.text for x in p["Type"].iter() if tag(x) in ("Type", "TypeSet") and x.text] if "Type" in p else []
-            )
-            TYPES.setdefault(name, set()).add(_types(types))
+            if "Type" in p:
+                types = [x.text for x in p["Type"].iter() if tag(x) in ("Type", "TypeSet") and x.text]
+                TYPES.setdefault(name, set()).add(_types(types))
 
 
 _collect()
@@ -195,6 +198,9 @@ FLAGS |= {"return_values_reuse": "ReturnValuesReuse"}
 WORDS = {"function": ("Функция", "Function"), "procedure": ("Процедура", "Procedure")}
 
 
+NAMELESS = ("Configuration", "Bots", "IntegrationServices", "Sequences")  # у этих модулей вид и имя не названы
+
+
 def _by_path(v: dict[str, Any], path: str) -> dict[str, bool]:
     """Владелец, вид, объект и форма выводятся из пути к файлу."""
     text, bad = TEXTS[path], {}
@@ -206,13 +212,22 @@ def _by_path(v: dict[str, Any], path: str) -> dict[str, bool]:
         if path.endswith(".bsl"):
             want |= {"module_type": PurePosixPath(path).stem}
             bad["form_name"] = v.get("form_name", form) != form
-        bad |= {k: v[k] != x for k, x in want.items() if v.get(k)}
+        bad |= {k: v[k] != x for k, x in want.items() if v.get(k) or k in v and folder not in NAMELESS}
         if "module_name" in v and folder == "CommonModules":
             bad["module_name"] = v["module_name"] != name
+    if v.get("owner_ref"):
+        bad["owner_ref"] = v["owner_ref"] != f"{FOLDERS.get(folder)}.{name}"
+    if v.get("edge_type") in ("subscription", "scheduled_job", "form_event"):  # что запускает метод
+        bad["source_name"] = v["source_name"] != (form or name)
+        element, _, event = v["detail"].rpartition(".")
+        near = f'"{event}">{v["caller_name"]}<' if v["edge_type"] == "form_event" else f">{event}<" * bool(event)
+        bad["detail"] = near not in text or element not in text
     if path.endswith(".xml"):
         for k in WRITTEN:
             if isinstance(v.get(k), (str, bool)) and v[k] != "":
                 bad[k] = f">{str(v[k]).lower()}<" not in text.lower()
+        if form and "form_name" in v:
+            bad["form_name"] = v["form_name"] != form
         if v.get("name") and "/Ext/" not in path:
             bad["name"] = v["name"] != PurePosixPath(path).stem
         if isinstance(v.get("source_count"), int):  # типы, названные прямо, без наборов
@@ -245,6 +260,8 @@ def _by_name(v: dict[str, Any]) -> dict[str, bool]:
     for a, b in (("name", "code"), ("item_name", "item_code")):
         if v.get(a) in PREDEFINED and "is_folder" in v:
             bad[b] = (v[b], str(v["is_folder"]).lower()) != PREDEFINED[v[a]]
+            if isinstance(v.get("types"), list):
+                bad["types"] = _types(v["types"]) != ITEM_TYPES[v[a]]
     if "handler_procedure" in v and "handler" in v:
         full = f"CommonModule.{v['handler_module']}.{v['handler_procedure']}"
         bad["handler"] = v["handler"] != full
@@ -268,7 +285,11 @@ def _in_module(v: dict[str, Any], path: str, own: bool, methods: dict[str, Any])
             else next((x for x in methods.values() if x["line"] + 1 == line), None)
         )
         size = x["last"] - x["line"] + 1 if x else 0
-        want = {"line": x["line"] + 1, "is_export": x["export"], "params": x["params"]} if x else {"name": None}
+        want = (
+            {"line": x["line"] + 1, "is_export": x["export"], "params": x["params"]}
+            if x
+            else {"name": None, "line": None}
+        )
         want |= {"end_line": x["last"] + 1, "loc": size} if x else {}
         bad |= {k: v[k] != w for k, w in want.items() if k in v}
         bad["type"] = bool(x) and v["type"] not in WORDS[x["kind"]]
@@ -279,6 +300,10 @@ def _in_module(v: dict[str, Any], path: str, own: bool, methods: dict[str, Any])
             inside = [x for x in methods.values() if span[0] <= x["line"] + 1 <= span[1]]
             size = {"methods": len(inside), "exports": sum(x["export"] for x in inside)}
             bad["totals"] = any(v["totals"][k] != n for k, n in size.items())
+    if own and "call_kind" in v and "(" in (text := line_of(path, v.get("call_line", line))):
+        # обработчик формы может быть назван по строке метода, а перехват - по аннотации: см. calls.form и calls.ext
+        if not bsltext.DECL.match(text) and not text.startswith("&"):
+            bad["call_kind"] = v["call_kind"] != ("background" if "ФоновыеЗадания." in text else "call")
     if isinstance(v.get("header_comment"), str):
         bad["header_comment"] = v["header_comment"].split("\n")[0].strip()[:60] not in TEXTS[path]
     if isinstance(v.get("lines"), list):  # строки, где документ пишет движения
@@ -360,13 +385,18 @@ def _of_object(v: dict[str, Any]) -> dict[str, bool]:
         kids = re.findall(r"<AddressingAttribute .*?<Name>(\w+)<", o.kids)
         bad["addressing_attributes"] = sorted(map(label, v["addressing_attributes"])) != sorted(kids)
     refs = [r for r in v.get("references") or [] if "used_in_suffix" in r]
-    if refs:
+    if isinstance(v.get("references"), list):
         link = lambda t: re.findall(r"cfg:(\w+)Ref\.(\w+)", str(t))  # noqa: E731
         fields = [(f"Attribute.{x[0]}", x[2]) for x in o.attrs]
         fields += [(f"TabularSection.{t}.Attribute.{x[0]}", x[2]) for t, rows in o.tabs for x in rows]
         ends = {(f"{k}.{n}", f"{x}.Type", "attribute_type") for x, t in fields for k, n in link(t)}
+        base = re.findall(r"<BasedOn>(.*?)</BasedOn>", o.props)
+        ends |= {(x, "BasedOn", "based_on") for x in re.findall(r">(\w+\.\w+)<", "".join(base))}
+        for x, form in re.findall(r"<Default(Object|List)Form>([^<]+)<", o.props):
+            ends.add((form.partition(".Form.")[0], f"Default{x}Form={form}", f"default_{x.lower()}_form"))
         got = {(r["ref_object"], r["used_in_suffix"], r["ref_kind"]) for r in refs}
-        bad["references"] = {x for x in got if x[2] == "attribute_type" and ".Dimension" not in x[1]} != ends
+        known = {x[2] for x in ends} | {"attribute_type"}  # другой вид связи сверяют ref.*
+        bad["references"] = {x for x in got if x[2] in known and ".Dimension" not in x[1]} != ends
     for r in refs:
         text, where = TEXTS[o.path + ".xml"], r["used_in_suffix"].split(".")
         if "ref_object" in r and (
@@ -408,6 +438,12 @@ TWICE = (r'^"Catalog.Контрагенты"$', r"DefinedType\.Владелец\
 
 def _numbers(v: dict[str, Any], cut_top: bool) -> dict[str, bool]:
     bad = {k: x > 0 for k, x in v.items() if k.startswith("failed_") and isinstance(x, int)}
+    if isinstance(v.get("target_key"), str):
+        file, _, method = v["target_key"].partition("::")
+        bad["target_key"] = f"{names.path(file)}::{method}" not in KEYS or method != v.get("name", method).lower()
+        if v.get("edge_type") == "cfe_override":  # назван модуль основной конфигурации и строка расширения
+            near = next((p for p in METHODS if names.path(p) == names.path(file)), "")
+            bad["file"] = v["file"] != near or not line_of("../ext/" + near, v["line"]).startswith("&")
     for k, near in COUNTS.items():
         rows = next((v[x] for x in near if isinstance(v.get(x), list)), None)
         if rows is not None and isinstance(v.get(k), int):
@@ -425,6 +461,8 @@ def _numbers(v: dict[str, Any], cut_top: bool) -> dict[str, bool]:
             if isinstance(v.get(g), dict) and isinstance(near, list):
                 same = v[g] == Counter(x.get(field) for x in near)
                 bad[g] = not same and (sum(v[g].values()) != v["total"] or not rest)
+    if "found" in v and "depth" in v:
+        bad["found"], bad["depth"] = v["found"] != bool(v["path"]), not v["found"] and v["depth"] != 0
     if v.get("found") and isinstance(v.get("path"), list) and "depth" in v:
         bad["call_line"] = v["path"][-1].get("call_line") is not None  # дальше вызывать нечего
         bad["depth"] = v["depth"] != len(v["path"]) - ("call_line" in v["path"][-1])
@@ -434,6 +472,15 @@ def _numbers(v: dict[str, Any], cut_top: bool) -> dict[str, bool]:
             bad["path"] = chain != [*(a for a, _ in ends), v["to"]]
         else:
             bad["path"] = (v["path"][0]["name"], v["path"][-1]["name"]) != (v["from"], v["to"])
+            bad["call_line"] |= any(
+                b["name"] not in line_of(a["module_path"], a["call_line"]) for a, b in pairwise(v["path"])
+            )
+            for x in v["path"]:  # у последнего нет вызова, а может не быть и файла
+                method, at = METHODS.get(x["module_path"], {}).get(x["name"]), x["call_line"]
+                bad["call_kind"] = bad.get("call_kind", False) or (x["call_kind"] is None) != (at is None)
+                if x["module_path"]:
+                    here = method and (at is None or method["line"] < at <= method["last"] + 1)
+                    bad["module_path"] = bad.get("module_path", False) or not here
     if isinstance(v.get("top"), list) and "occurrences" in v and not cut_top and len(v["top"]) < 20:  # 20 - без top
         bad["occurrences"] = v["occurrences"] != sum(x["count"] for x in v["top"])
         bad["files_matched"] = v["files_matched"] != len(v["top"])
@@ -444,8 +491,9 @@ def _numbers(v: dict[str, Any], cut_top: bool) -> dict[str, bool]:
         want = [len(parts), *(sum(x[k] for x in parts) for k in ("methods", "exports"))]
         bad["totals"] = [totals[k] for k in ("modules", "methods", "exports")] != want
     if isinstance(v.get("detail"), dict) and isinstance(v.get("text"), str):
-        near = [v["detail"].get(k) for k in ("name", "attr_name", "synonym", "object_name", "header_comment")]
-        bad["text"] = not any(x and v["text"].startswith(x) for x in near)
+        near = ["name", "attr_name", "header_comment", "item_name", "item_synonym", "synonym"]
+        near = [v["detail"].get(k) for k in near + ["object_name"] * (v.get("source_type") == "object")]
+        bad["text"] = not any(x and (v["text"] == x or v["text"].startswith(f"{x} (")) for x in near)
     if isinstance(v.get("overrides"), list) and "unique_methods" in v and not v.get("truncated"):
         for k, keys in UNIQUE.items():
             bad[k] = v[k] != len({tuple(x[i] for i in keys) for x in v["overrides"]})
@@ -456,6 +504,7 @@ def _numbers(v: dict[str, Any], cut_top: bool) -> dict[str, bool]:
         if not v.get("content_truncated"):
             listed = [f"{x['type']}.{x['name']}" for x in v["standard_objects"]]
             bad["standard_objects"] = sorted(listed) != sorted(v["raw_content"])
+            bad["is_custom"] = any(x.get("is_custom") for x in v["standard_objects"])
     meta = v.get("_meta")
     if isinstance(v.get("callers"), list) and isinstance(meta, dict) and "total_callers" in meta:
         end = meta["offset"] + len(v["callers"])
@@ -495,31 +544,13 @@ def _odd(v: Any, path: str, cut_top: bool, key: str, known: int) -> list[str]:
 # ─────────────────────────── весь список ─────────────────────────────
 
 
-def _found(word: str, where: Callable[[str], Any]) -> set[Any]:
-    return {(p, n) for p in METHODS for n in where(p) if word.lower() in n.lower()}
-
-
 def _glob(mask: str) -> str:
     return re.escape(mask).replace(r"\*\*/", "(.*/)?").replace(r"\*\*", ".*").replace(r"\*", "[^/]*")
 
 
 FULL: dict[tuple[str, str], tuple[Callable[[Any], Any], Callable[[str], set[Any]]]] = {
     # (помощник, единственный параметр): что взять из строки ответа и какими должны быть все строки
-    ("search_methods", "query"): (lambda x: (x["module_path"], x["name"]), lambda q: _found(q, METHODS.__getitem__)),
-    ("search_regions", "query"): (lambda x: (x["module_path"], x["name"]), lambda q: _found(q, REGIONS.__getitem__)),
     ("find_exports", "path"): (lambda x: x["name"], lambda p: {n for n, x in METHODS[p].items() if x["export"]}),
-    ("find_by_type", "meta_type"): (
-        lambda x: x["path"],
-        lambda k: {p for p in METHODS if p in FILES and owner(p)[0] == k},
-    ),
-    ("find_module", "name"): (
-        lambda x: x["path"],
-        lambda n: {p for p in METHODS if n.lower() in owner(p)[1].lower()},
-    ),
-    ("grep", "pattern"): (
-        lambda x: (x["file"], x["line"]),
-        lambda w: {(p, i) for p in FILES if p in TEXTS for i, t in enumerate(TEXTS[p].split("\n"), 1) if w in t},
-    ),
     ("glob_files", "pattern"): (str, lambda g: {p for p in FILES if re.fullmatch(_glob(g), p)}),
     ("find_files", "name"): (str, lambda n: {p for p in FILES if n in p}),
 }
@@ -550,7 +581,7 @@ def _tree(text: str) -> list[str]:
 
 
 def texts(a: Answer) -> list[str]:
-    """Ответы текстом: тело метода, файл, дерево и сводка поиска сверены построчно. Справку help так не проверить."""
+    """Ответы текстом: тело метода, файл и дерево сверены построчно. Справку help так не проверить."""
     path, out = a.args.get("path", ""), []
     if a.tool in ("read_file", "read_files"):
         for p, t in {path: a.v}.items() if isinstance(a.v, str) else a.v.items():
@@ -572,13 +603,6 @@ def texts(a: Answer) -> list[str]:
         depth = a.args.get("max_depth", 3) + (path.count("/") + 1 if path else 0)
         if sorted(_tree(a.v)) != sorted(p for p in near if p.count("/") < depth):
             out.append("файлы не те")
-    if a.tool == "grep_summary":
-        near = {p: t.split("\n") for p, t in TEXTS.items() if p in FILES and p.startswith(path)}
-        want = {p: [(i, x.strip()) for i, x in enumerate(t, 1) if a.args["pattern"] in x] for p, t in near.items()}
-        want = {p: x for p, x in sorted(want.items()) if x}
-        parts = [f"  {p} ({len(x)} matches):" + "".join(f"\n    L{i}: {t}" for i, t in x) for p, x in want.items()]
-        head = f"{sum(map(len, want.values()))} matches in {len(want)} files:"
-        out += [] if a.v == "\n\n".join([head, *parts]) else ["строки не те"]
     return out
 
 
@@ -590,85 +614,35 @@ def _override(file: str, name: str) -> list[tuple[int, str]]:
     return [(i, x) for i, x in enumerate(lines, 1) if at < i <= last + 1]
 
 
-def _whole_set(a: Answer) -> tuple[set[str], set[str]]:
-    """Что должно быть среди строк ответа, и что в нём есть."""
-    at = f"/{a.args.get('object_name')}/"
-    if a.tool == "parse_form" and set(a.args) <= {"object_name", "form_name"}:
-        found = {p.split("/")[-3] for p in TEXTS if p in FILES and p.endswith("/Ext/Form.xml") and at in p}
-        return {x for x in found if a.args.get("form_name", x) == x}, {x["form_name"] for x in a.v}
-    if a.tool == "find_predefined" and set(a.args) == {"object_name"}:
-        # вложенных в группу программа не видит, о них fact.predefined
-        near = [ET.fromstring(t.encode()) for p, t in TEXTS.items() if at in p and p.endswith("/Predefined.xml")]
-        items = [x for root in near for x in root if x.tag.endswith("}Item")]
-        return {x.text or "" for i in items for x in i if x.tag.endswith("}Name")}, {x["item_name"] for x in a.v}
-    if a.tool == "find_module" and set(a.args) == {"name", "category"}:
-        near = [
-            p for p in METHODS if owner(p)[0] == a.args["category"] and a.args["name"].lower() in owner(p)[1].lower()
-        ]
-        return set(near), {x["path"] for x in a.v}
-    return set(), set()
+def _same_object(a: str, b: str) -> bool:
+    """«Документ.X», «Document.X» и просто «X» - одно и то же, а «Catalog.X» и «Document.X» - нет."""
+    known = {k.ru.lower(): k.en.lower() for k in m.KINDS.values()}
+    (x, _, one), (y, _, two) = (s.lower().rpartition(".") for s in (a, b))
+    return one == two and (not x or not y or known.get(x, x) == known.get(y, y))
 
 
 def partial(a: Answer) -> list[str]:
     """Чего в списке не хватает и что в нём лишнее, когда весь список известен."""
     if isinstance(a.v, str) or a.tool in ("read_files", "read_procedure"):
         return texts(a)
-    asked = [str(x).split(".")[-1].lower() for x in a.args.values()]
     if a.tool == "extract_procedures" and (path := str(a.args.get("path"))) in SEEN:
         got = sorted(x["name"] for x in a.v)
         return [] if any(got == sorted(x) for x in SEEN[path]) else [f"методы не те: {', '.join(got)}"]
     if isinstance(a.v, dict):
         echo = (*ECHO, *(k for k in ("name", "object_name") if k in a.args))
-        said = {k: a.v[k].split(".")[-1].lower() for k in echo if isinstance(a.v.get(k), str)}
-        bad = [f"ответ о другом: {k}={x}" for k, x in said.items() if x and x not in asked]
+        said = {k: a.v[k] for k in echo if a.v.get(k) and isinstance(a.v[k], str)}
+        asked = [str(x) for x in a.args.values()]
+        bad = [f"ответ о другом: {k}={x}" for k, x in said.items() if not any(_same_object(x, y) for y in asked)]
         if a.tool == "find_call_hierarchy":
             name, first = a.args.get("name"), a.v["tree"][0]["name"]
             want = [name, name, a.args.get("depth", 2), a.args.get("direction", "callers"), len(a.v["tree"])]
             got = [a.v["root"], first, a.v["depth"], a.v["direction"], a.v["visited"]]
             bad += [f"{x}, а должно быть {y}" for x, y in zip(got, want) if x != y]
-        if a.tool == "count_matches":
-            word = a.args["pattern"] if a.args.get("regex") else re.escape(a.args["pattern"])
-            seek = re.compile(word, re.I if a.args.get("ignore_case", True) else 0).search
-            kind, at = "." + a.args.get("file_types", "bsl"), a.args.get("path", "")
-            near = [p for p in TEXTS if p.endswith(kind) and p.startswith(at)]
-            near = [p for p in near if p in FILES or a.v["extensions_included"]]
-            want = {p: n for p in near if (n := sum(bool(seek(x)) for x in TEXTS[p].split("\n")))}
-            bad += [f"строк не {x['count']}: {x['file']}" for x in a.v["top"] if want.get(x["file"]) != x["count"]]
-            if (a.v["files_matched"], a.v["occurrences"]) != (len(want), sum(want.values())):
-                bad.append(f"строк найдено {a.v['occurrences']}, в эталоне {sum(want.values())}")
-            by = {"category": lambda p: owner(p)[0], "file": str}.get(a.args.get("group_by", "category"))
-            sums = {k: sum(n for p, n in want.items() if by(p) == k) for k in map(by, want)} if by else {}
-            bad += [f"группа не та: {x}" for x in a.v["groups"] if by and sums.get(x["key"]) != x["count"]]
         if "is_postable" in a.v:
             word = re.findall(r"<Posting>(\w+)<", TEXTS[f"Documents/{a.args['document_name']}.xml"])[0]
             if (a.v.get("posting", word), a.v["is_postable"]) != (word, word == "Allow"):
                 bad.append(f"проведение не то: {a.v.get('posting')}, {a.v['is_postable']}")
-        if a.tool == "find_references_to_object" and "Контрагенты" not in str(a.args):  # там ссылка есть дважды: TWICE
-            rows = [json.dumps(x, sort_keys=True) for x in a.v["references"]]
-            bad += ["повтор ссылки"] * (len(rows) > len(set(rows)))
-        whole = a.tool == "grep_read" and set(a.args) <= {"pattern", "path"}  # с context_lines вид текста другой
-        if whole:
-            files = a.v["files"]
-            bad += texts(Answer("read_files", {}, a.stand, json.dumps(files)))
-            near = {p: t.split("\n") for p, t in TEXTS.items() if p in FILES and p.startswith(a.args.get("path", ""))}
-            want = {(p, i) for p, t in near.items() for i, x in enumerate(t, 1) if a.args["pattern"] in x}
-            got = [(p, x["line"]) for p, x_ in a.v["matches"].items() for x in x_]
-            if sorted(got) != sorted(want) or set(files) != {p for p, _ in want}:
-                bad.append(f"строк найдено {len(got)}, в эталоне {len(want)}")
-            if a.v["summary"] != f"{len(want)} matches in {len(files)} files":
-                bad.append(f"итог не тот: {a.v['summary']}")
         return bad
-    want, got = _whole_set(a)
-    if lost := want - got:
-        return [f"нет строки: {x}" for x in sorted(lost)]
-    if a.tool == "search_objects" and "query" in a.args:
-        word = a.args["query"].lower()
-        ru = lambda x: m.KINDS[FOLDERS[x["category"]]].ru  # noqa: E731 - ищется и по виду: «ПланОбмена»
-        near = [(x["object_name"], x["synonym"], ru(x)) for x in a.v if "object_name" in x]
-        got = {(x["category"], x["object_name"]) for x in a.v if "object_name" in x}
-        want = {k for k, o in MODEL.items() if word in f"{o.name} {o.syn}".lower() and o.kind not in UNLISTED}
-        lost = [f"нет строки: {x}" for x in sorted(want - got)] if set(a.args) == {"query"} else []
-        return lost + [f"лишнее: {x}" for x in near if word not in " ".join(x).lower()]
     key = (a.tool, next(iter(a.args), ""))
     if len(a.args) != 1 or key not in FULL or not isinstance(a.v, list):
         return []

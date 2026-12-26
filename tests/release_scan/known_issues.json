@@ -100,5 +100,13 @@
       "not-flagged",
       "password-unclear"
     ]
+  },
+  {
+    "url": "https://github.com/Dach-Coin/rlm-tools-bsl/issues",
+    "title": "git_search: на Linux выражение с диапазоном [а-я] отвергнуто, а подсказка винит синтаксис Python (issue пока нет)",
+    "causes": [
+      "git-range"
+    ],
+    "actual": "Invalid collation character"
   }
 ]

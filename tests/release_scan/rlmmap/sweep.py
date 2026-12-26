@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 from typing import Any
@@ -9,37 +10,57 @@ from typing import Any
 from .flaws import mend
 from .lab import Answer, Lab
 from .names import FIELDS, WORD
+from .narrow import narrow
 from .rows import LISTS, PATHS, as_cf, odd, partial, strangers
 
 LIMITS = ("limit", "details_limit", "top", "max_files", "max_results", "offset", "posting_calls_offset")
 CUT = re.compile(r"^scanned|(returned|truncated|truncated_by|has_more|offset)$")  # зависит от limit по делу
 
 
-def beyond(part: Any, whole: Any, at: str = "") -> list[str]:
-    """Что в урезанном ответе не так, как в полном: каждая запись там есть и показана не больше раз, чем там."""
+# Эти списки limit, top и max_results режут, а details_limit - следующие. Остальные полны и в урезанном ответе.
+SLICED = {*LISTS, "", "callers", "top", "groups", "standard_objects", "raw_content", "xml_options", "code_options"}
+DETAILS = {"matched_objects", "rights_by_object"}
+
+
+def _room(args: dict[str, Any], at: str, full: int) -> int:
+    """Сколько строк из full показывает ответ с такими параметрами."""
+    if at in DETAILS:
+        return min(full, args.get("details_limit", full))
+    if at not in SLICED:
+        return full
+    return min(max(0, full - args.get("offset", 0)), *(args.get(k, full) for k in ("limit", "top", "max_results")))
+
+
+def beyond(part: Any, whole: Any, args: dict[str, Any], at: str = "") -> list[str]:
+    """Что в урезанном ответе не так, как в полном: каждая запись там есть, и показано их столько, сколько просили."""
     if isinstance(part, dict) and isinstance(whole, list):  # с limit вместо списка приходит словарь с ним
         lost = [f"total: {part['total']}, а строк {len(whole)}"] if part.get("total", len(whole)) != len(whole) else []
-        return lost + beyond(next((part[k] for k in LISTS if isinstance(part.get(k), list)), None), whole, at)
+        return lost + beyond(next((part[k] for k in LISTS if isinstance(part.get(k), list)), None), whole, args, at)
     if isinstance(part, dict) and isinstance(whole, dict):
         keys = [k for k in part if k in whole and (k in FIELDS or not WORD.fullmatch(k)) and not CUT.search(k)]
-        return [x for k in keys for x in beyond(part[k], whole[k], k)]
+        return [x for k in keys for x in beyond(part[k], whole[k], args, k)]
     if isinstance(part, list) and isinstance(whole, list):
-        rest, out = list(whole), []
+        rest, out, room = list(whole), [], _room(args, at, len(whole))
         for x in part:
-            near = next((i for i, y in enumerate(rest) if not beyond(x, y, at)), None)
+            near = next((i for i, y in enumerate(rest) if not beyond(x, y, args, at)), None)
             if near is None:
                 out.append(f"нет в полном ответе или повтор: {json.dumps(x, ensure_ascii=False)[:200]}")
             else:
                 del rest[near]
+        if len(part) != room and "max_files" not in args:  # сколько строк в стольких файлах, знает narrow
+            out.append(f"{at or 'строк'}: {len(part)}, а должно быть {room} из {len(whole)}")
         return out
     same = part == whole or at == "summary" and str(part).startswith(f"{whole} (")  # «… (showing 1, 3 more)»
     return [] if same else [f"{at}: {str(part)[:100]}, а в полном ответе {str(whole)[:100]}"]
 
 
-def look(a: Answer) -> tuple[list[str], list[str]]:
-    """Что в ответе чужое и что в нём неверно."""
+def look(a: Answer, schema: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Что в ответе чужое и что в нём неверно. schema - пределы, которые действуют и без параметра."""
+    known = schema.get(a.tool, {}).get("params", {})
+    room = {k: int(x["default"]) for k, x in known.items() if k in LIMITS and str(x["default"]).isdigit()}
     if a.stand == "edt":
-        b = Answer(a.tool, as_cf(a.args), a.stand, "")
+        b = copy.copy(a)
+        b.args = as_cf(a.args)
         b.v = as_cf(mend(a.stand, a.tool, a.v)[0], str(a.args.get("object_ref", "")))
         a = b
     # у этих двух path - каталог: фильтр из вызова и папка расширения
@@ -51,7 +72,7 @@ def look(a: Answer) -> tuple[list[str], list[str]]:
         return out
     for bad, find in (
         (out[0], lambda: strangers(a.v, keys)),
-        (out[1], lambda: odd(a.v, str(a.args.get("path", "")), "top" in a.args) + partial(a)),
+        (out[1], lambda: odd(a.v, str(a.args.get("path", "")), "top" in a.args) + partial(a) + narrow(a, room)),
     ):
         try:
             bad += find()
@@ -67,13 +88,13 @@ def known_names(lab: Lab) -> None:
     for a in list(lab.calls.values()):
         if a.stand in ("cf", "cf-live", "edt"):  # и отказ с пояснениями тоже
             near = found.setdefault("edt." * (a.stand == "edt") + a.tool, [[], []])
-            for bad, x in zip(near, look(a)):
+            for bad, x in zip(near, look(a, lab.schema)):
                 bad += [(a, i) for i in x]
             # наименьший limit по умолчанию - 30: с большим ответ не короче обычного
             cut = [k for k in LIMITS if k in a.args and (k.endswith("offset") or a.args[k] < 30)]
             if cut and not a.error:
                 full = lab.call(a.tool, {k: x for k, x in a.args.items() if k not in cut}, a.stand)
-                near[1] += [(a, i) for i in ([] if full.error else beyond(a.v, full.v))]
+                near[1] += [(a, i) for i in ([] if full.error else beyond(a.v, full.v, a.args))]
     for name, both in sorted(found.items()):
         tool = name.removeprefix("edt.")
         for kind, title, cause, want, bad in (

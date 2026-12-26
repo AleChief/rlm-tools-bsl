@@ -12,6 +12,40 @@ DOC, FORM = "Documents/ЗаказПокупателя.xml", "Documents/Зака�
 DOC_MODULE = "Documents/ЗаказПокупателя/Ext/ObjectModule.bsl"
 EXT = "../project/ext"  # от рабочей папки сервера: полный путь у каждого прогона свой, и ответы было бы не сравнить
 
+CALLERS: dict[str, tuple[str, set[tuple[str, str, int]]]] = {  # метод: (его модуль, {(модуль, кто вызывает, строка)})
+    "Пересчитать": (
+        "Цены",
+        {
+            (CALLS, "Прямо", 2),
+            (CALLS, "ДваРаза", 6),
+            (CALLS, "ДваРаза", 7),
+            (CALLS, "ЧерезПеременную", 12),
+            (CALLS, "ДругимРегистром", 21),
+            (USES, "ВФоне", 22),
+        },
+    ),
+    "ОкруглитьСумму": (
+        "ОбщегоНазначения",
+        {
+            (COMMON, "ПередатьДанные", 13),
+            (ORDERS, "РассчитатьСумму", 4),
+            ("../ext/CommonModules/др_Цены/Ext/Module.bsl", "др_Скидка", 3),
+        },
+    ),
+    "ОбработатьЗаказ": (
+        "РаботаСЗаказами",
+        {(ORDERS, "ПередЗаписьюЗаказа", 26), (DOC_MODULE, "ОбработкаПроведения", 10)},
+    ),
+    "СформироватьПроводки": ("", {(DOC_MODULE, "ОбработкаПроведения", 16)}),
+    "Курс": ("Цены", {(PRICES, "Пересчитать", 12)}),
+    "НикемНеВызывается": ("Цены", set()),
+}
+# Эти методы встречаются только внутри дерева вызовов.
+INNER_CALLERS = {
+    "ПередатьДанные": ("ОбщегоНазначения", {(ORDERS, "ОтправитьВОбмен", 34)}),
+    "РассчитатьСумму": ("РаботаСЗаказами", {(ORDERS, "ОбработатьЗаказ", 12)}),
+}
+
 # fmt: off
 BASE: dict[str, dict[str, Any]] = {
     "find_module": {"name": "Цены"}, "find_by_type": {"meta_type": "Documents"}, "extract_procedures": {"path": PRICES}, "find_exports": {"path": PRICES}, "count_matches": {"pattern": "Цены"},
@@ -153,7 +187,7 @@ EFFECTS: list[P] = [
     P("find_attributes", "kind", {"object_name": "ЦеныНоменклатуры"}, "resource", lambda a, b: names(a, "attr_name") == ["Цена"], "только ресурс"),
     P("find_attributes", "limit", {}, 2, lambda a, b: len([x for x in a if x.get("attr_name")]) == 2 < len(b), "две строки"),
     P("find_predefined", "name", {}, "Касса", lambda a, b: names(a, "item_code") == ["50"], "счёт 50"),
-    P("find_predefined", "object_name", {}, "Хозрасчетный", lambda a, b: names(a, "item_name") == ["Товары", "Касса"], "два счёта"),
+    P("find_predefined", "object_name", {}, "Хозрасчетный", lambda a, b: sorted(names(a, "item_name")) == ["Касса", "Товары"], "два счёта"),
     P("find_predefined", "limit", {}, 1, lambda a, b: len([x for x in a if x.get("item_name")]) == 1 < len(b), "одна строка"),
     P(FO, "object_name", {}, "Склады", lambda a, b: names(a["xml_options"]) == ["ВестиСклады"], "опция «ВестиСклады»"),
     P(FO, "include_code", {"object_name": "Использование"}, False, lambda a, b: a["code_total"] == 0 < b["code_total"], "без поиска в коде"),

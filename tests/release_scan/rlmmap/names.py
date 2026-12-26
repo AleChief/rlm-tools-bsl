@@ -86,7 +86,10 @@ def value(v: Any) -> Any:
         if re.search(r"\.(bsl|mdo|xml|form|rights|dcs|mxlx?|txt)$", v):
             return path(v)
         if "\n" in v:
-            return re.sub(r"[\w./]+\.bsl", lambda g: path(g[0]), v)
+            v = re.sub(r"[\w./]+\.bsl", lambda g: path(g[0]), v)
+            head, *files = v.split("\n\n")
+            # итог grep_summary: файлы идут в порядке диска, он ничего не значит
+            return "\n\n".join([head, *sorted(files)]) if re.match(r"\d+ matches in ", v) else v
         v = re.sub(r"^(cfg|v8|xs|v8ui|xr):(?=[A-Z])", "", v)
         return TYPES.get(v, v)
     if isinstance(v, dict):

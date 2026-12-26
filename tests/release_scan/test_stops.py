@@ -15,6 +15,7 @@ import tarfile
 import tempfile
 import time
 import unittest
+from collections import Counter
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -30,6 +31,8 @@ from rlmmap import (  # noqa: E402
     index_checks,
     model,
     names,
+    narrow,
+    refs,
     release,
     report,
     rows,
@@ -40,7 +43,7 @@ from rlmmap import (  # noqa: E402
 )
 from rlmmap.lab import Answer, Lab, fields, norm, plain, shape, unread  # noqa: E402
 from rlmmap.server import Down, Server, clean_env, command  # noqa: E402
-from rlmmap.whole import ALIKE, _profile, same, whole  # noqa: E402
+from rlmmap.whole import ALIKE, ORDER, OVERRIDE, PROFILE, _profile, same, whole  # noqa: E402
 
 HOME = Path.home()  # tests/conftest.py подменяет её на время каждого теста
 # В Windows python из venv - посредник: он держит вывод программы открытым и после её завершения.
@@ -995,8 +998,20 @@ class Files(unittest.TestCase):
         scan.accepted()
         for e in scan.known():
             self.assertTrue(
-                e["url"].startswith(release.REPO + "/issues/") and e["title"] and (e.keys() & {"checks", "causes"})
+                e["url"].startswith(release.REPO + "/issues") and e["title"] and (e.keys() & {"checks", "causes"})
             )
+
+    def test_range_refused_on_linux_is_described(self) -> None:
+        """Описан один отказ git: диапазон [а-я] на Linux. Другой ответ на тот же вызов остаётся новой ошибкой."""
+        refused = {"results": [], "error": "pattern отвергнут git grep -E: Invalid collation character"}
+        for v, known in ((refused, True), ({**refused, "error": "нет git"}, False), ({"results": []}, False)):
+            with self.subTest(v):
+                lab = Lab(scan.known())
+                lab.schema = {"git_search": {"params": {}}}
+                lab.call = lambda tool, args=None, stand="cf", v=v, **_: Answer(tool, args or {}, stand, json.dumps(v))
+                checks.text(lab)
+                c = next(c for c in lab.checks if c["id"] == "text.git.range")
+                self.assertEqual((c["status"], "known" in c), ("fail", known))
 
     def test_page_is_built(self) -> None:
         old, new = rep("1.0.0", check("a")), rep("1.1.0", check("a", "fail"))
@@ -1016,7 +1031,7 @@ class Files(unittest.TestCase):
     def test_names_of_the_answer_are_checked(self) -> None:
         """Имя, файл или строка, которых в эталоне нет, не должны потеряться среди верных."""
         right = {"category": "Documents", "object_name": "ЗаказПокупателя", "file": "Documents/ЗаказПокупателя.xml"}
-        call = {"path": checks.CALLS, "line": 2}
+        call = {"path": effects.CALLS, "line": 2}
         self.assertEqual(rows.strangers([right, call, {"used_in": "Document.ЗаказПокупателя.Attribute.Склад"}]), [])
         for wrong in (
             {**right, "category": "Catalogs"},
@@ -1046,16 +1061,19 @@ class Files(unittest.TestCase):
             "end_line": 18,
             "params": ["Валюта"],
         }
-        found = {**method, "module_path": checks.PRICES, "object_name": "Цены", "owner": "main"}
+        found = {**method, "module_path": effects.PRICES, "object_name": "Цены", "owner": "main"}
         caller = {
-            "file": checks.CALLS,
+            "file": effects.CALLS,
             "caller_name": "ДваРаза",
             "caller_is_export": True,
             "line": 6,
             "module_type": "Module",
+            "call_kind": "call",
+            "object_name": "Запуск",
+            "target_key": f"{names.path(effects.PRICES)}::пересчитать",
         }
         issue = {
-            "file": checks.CALLS,
+            "file": effects.CALLS,
             "line": 25,
             "caller": "МенеджерСправочника",
             "expression": "Справочники.Договоры.Подобрать();",
@@ -1072,7 +1090,7 @@ class Files(unittest.TestCase):
         sums = {
             "files_matched": 1,
             "occurrences": 9,
-            "top": [{"file": checks.CALLS, "count": 9}],
+            "top": [{"file": effects.CALLS, "count": 9}],
             "groups": [{"key": "CommonModules", "count": 9}],
         }
         field = {"name": "Контрагент", "synonym": "Покупатель", "type": ["CatalogRef.Контрагенты"]}
@@ -1093,6 +1111,29 @@ class Files(unittest.TestCase):
             "lines": [11, 13],
             "file": "Documents/ЗаказПокупателя/Ext/ObjectModule.bsl",
         }
+        place = {k: x for k, x in method.items() if k != "name"} | {"file": effects.PRICES}
+        step = {
+            "name": "РассчитатьСумму",
+            "module_path": "CommonModules/РаботаСЗаказами/Ext/Module.bsl",
+            "call_line": 4,
+            "call_kind": "call",
+        }
+        last = {"name": "ОкруглитьСумму", "module_path": effects.COMMON, "call_line": None, "call_kind": None}
+        way = {"found": True, "from": step["name"], "to": last["name"], "path": [step, last], "depth": 1}
+        part = {"raw_content": ["Catalog.Склады"], "total_objects": 1}
+        part["standard_objects"] = [{"type": "Catalog", "name": "Склады", "is_custom": False}]
+        shared = f"{names.path(effects.COMMON)}::округлитьсумму"
+        start = {"edge_type": "form_event", "source_name": "ФормаДокумента", "detail": "Контрагент.StartChoice"}
+        start |= {"file": "Documents/ЗаказПокупателя/Forms/ФормаДокумента/Ext/Form.xml", "target_key": None}
+        start["caller_name"] = "КонтрагентНачалоВыбора"
+        around = {"edge_type": "cfe_override", "file": effects.COMMON, "line": 1, "target_key": shared}
+        hit = {"source_type": "method", "text": "Курс", "path": effects.PRICES, "detail": found}
+        layout = {
+            "name": "ОсновнаяСхема",
+            "owner_ref": "Report.АнализПродаж",
+            "file": "Reports/АнализПродаж/Templates/ОсновнаяСхема.xml",
+        }
+        form = {"form_name": "ФормаВыбора", "file": "Catalogs/Контрагенты/Forms/ФормаВыбора/Ext/Form.xml"}
         flags = {"module_name": "Цены", "global": False, "server": True, "file": "CommonModules/Цены.xml"}
         for right, changes in (
             (
@@ -1107,7 +1148,17 @@ class Files(unittest.TestCase):
                     {"type": "Процедура"},
                 ),
             ),
-            (caller, ({"caller_name": "Прямо"}, {"caller_is_export": False}, {"module_type": "ObjectModule"})),
+            (
+                caller,
+                (
+                    {"caller_name": "Прямо"},
+                    {"caller_is_export": False},
+                    {"module_type": "ObjectModule"},
+                    {"object_name": None},
+                    {"call_kind": "background"},
+                    {"target_key": "Чужой/Module.bsl::пересчитать"},
+                ),
+            ),
             (issue, ({"caller": "Прямо"}, {"expression": "Цены.Курс();"})),
             (
                 total,
@@ -1124,7 +1175,31 @@ class Files(unittest.TestCase):
             (event, ({"event": "OnWrite"}, {"handler_module": "Цены"}, {"handler": "CommonModule.Цены.Курс"})),
             (order, ({"forms": ["ФормаДокумента"]}, {"forms": [*order["forms"], "ФормаОтчета"]}, {"posting": "Deny"})),
             (flags, ({"global": True}, {"server": False})),
+            (start, ({"source_name": "ФормаСписка"}, {"detail": "Контрагент.OnOpen"})),
+            (around, ({"file": effects.PRICES}, {"line": 2}, {"target_key": "Чужой/Module.bsl::округлитьсумму"})),
+            (hit, ({"text": "Ку"}, {"text": "Курсы"}, {"text": "Цены"})),
+            (layout, ({"owner_ref": "Report.Другой"}, {"owner_ref": "Document.АнализПродаж"})),
+            ({**form, "module_path": ""}, ({"form_name": "ФормаЭлемента"}, {"module_path": effects.PRICES})),
+            ({"path": "Ext/SessionModule.bsl", "category": None, "object_name": None}, ()),
+            ({"path": effects.PRICES, "category": "CommonModules"}, ({"category": None}, {"category": "Catalogs"})),
             (writer, ({"lines": [11]}, {"lines": [11, 12]}, {"name": "Хозрасчетный"})),
+            (place, ({"line": place["line"] + 1},)),
+            (part, ({"standard_objects": [{**part["standard_objects"][0], "is_custom": True}]},)),
+            (
+                way,
+                (
+                    {"path": [{**step, "call_line": 13}, last]},
+                    {"path": [{**step, "call_line": 5}, last]},
+                    {"path": [last]},
+                    {"depth": 2},
+                    {"found": False},
+                    {"path": [{**step, "module_path": effects.PRICES}, last]},
+                    {"path": [{**step, "call_kind": None}, last]},
+                    {"path": [step, {**last, "call_kind": "call"}]},
+                    {"path": [step, {**last, "module_path": effects.PRICES}]},
+                ),
+            ),
+            ({**way, "found": False, "path": None, "depth": 0}, ({"depth": 1}, {"found": True})),
         ):
             self.assertEqual(rows.odd([right]), [])
             for wrong in changes:
@@ -1140,7 +1215,7 @@ class Files(unittest.TestCase):
         ]
         plan.append({"ref": "Constant.ОсновнойСклад", "auto_record": False})
         mask = {"pattern": "Catalogs/Контрагенты/Ext/*.bsl"}
-        for got, ok in ((paths, True), (paths[:1], False), ([*paths, checks.PRICES], False)):
+        for got, ok in ((paths, True), (paths[:1], False), ([*paths, effects.PRICES], False)):
             self.assertEqual(not rows.partial(Answer("glob_files", mask, "cf", json.dumps(got))), ok)
         for got, ok in (
             (plan, True),
@@ -1191,7 +1266,7 @@ class Files(unittest.TestCase):
 
     def test_expected_fixes_of_known_errors_pass(self) -> None:
         """Каждое исправление описанной ошибки можно сделать двумя способами: сканер принимает оба."""
-        shadow = {"file": checks.USES, "caller_name": "ОдноимённыйПараметр", "line": 29, "call_kind": "call"}
+        shadow = {"file": effects.USES, "caller_name": "ОдноимённыйПараметр", "line": 29, "call_kind": "call"}
         opens = {
             "file": "CommonForms/ФормаВопроса/Ext/Form.xml",
             "caller_name": "",
@@ -1214,7 +1289,7 @@ class Files(unittest.TestCase):
         for got, ok in (([], True), ([opens], True), ([shadow], False)):
             with self.subTest(got):
                 self.assertEqual(hint.test({"callers": got}, {}), ok)
-        catalog = {"type": "СправочникСсылка.Договоры", "file": checks.DOC_MODULE, "line": 4, "declared": True}
+        catalog = {"type": "СправочникСсылка.Договоры", "file": effects.DOC_MODULE, "line": 4, "declared": True}
         for via, want in (("metadata", "pass"), ("direct", "fail")):
             with self.subTest(via):
                 here = {
@@ -1253,8 +1328,10 @@ class Files(unittest.TestCase):
         for line, ok in ((at, True), (at + 1, True), (at + 9, False)):
             with self.subTest(line):
                 v = {"file": path, "caller_name": "др_ОкруглитьСумму", "line": line, "call_kind": "cfe_override"}
-                a = Answer("find_callers_context", {"proc_name": "ОкруглитьСумму"}, "cf", json.dumps({"callers": [v]}))
-                self.assertEqual(sweep.look(a)[1] == [], ok)
+                near = [dict(zip(("file", "caller_name", "line"), x)) for x in effects.CALLERS["ОкруглитьСумму"][1]]
+                raw = json.dumps({"callers": [*near, v]})
+                a = Answer("find_callers_context", {"proc_name": "ОкруглитьСумму"}, "cf", raw)
+                self.assertEqual(sweep.look(a, {})[1] == [], ok)
 
     def test_known_error_does_not_hide_a_new_one(self) -> None:
         """В EDT у предопределённых нет кода. Эту ошибку ловит своя проверка, а остальной ответ сверяется целиком."""
@@ -1298,30 +1375,199 @@ class Files(unittest.TestCase):
         ):
             with self.subTest([x["name"] for x in got]):
                 a = Answer("extract_procedures", {"path": path}, "cf", json.dumps(got))
-                self.assertEqual(sweep.look(a) == ([], []), ok)
+                self.assertEqual(sweep.look(a, {}) == ([], []), ok)
 
     def test_lost_and_foreign_rows_without_comparison(self) -> None:
         """Потеря сразу на всех стендах: между собой ответы сошлись бы, поэтому каждый сверяется с эталоном."""
-        form = lambda n: {"form_name": n, "object_name": "ЗаказПокупателя", "category": "Documents"}  # noqa: E731
-        forms = [form("ФормаДокумента"), form("ФормаСписка")]
+        path = "Catalogs/Контрагенты/Forms/{}/Ext/Form.xml"
+        event = {"element": "", "event": "OnOpen", "handler": "ПриОткрытии"}
+        event |= {"element_type": "", "data_path": "", "scope": "form"}
+        field = {"name": "Значение", "types": ["xs:string"], "main": False}
+        full = {"handlers": [event], "commands": [], "attributes": [field]}
+        forms = [{"form_name": n, "file": path.format(n), **full} for n in ("ФормаВыбора", "ФормаЭлемента")]
+        query = "ВЫБРАТЬ Документ.Номер ИЗ Документ.ЗаказПокупателя КАК Документ"
+        table = {"name": "Список", "types": ["cfg:DynamicList"], "main": True, "query_text": query}
+        table["main_table"] = "Document.ЗаказПокупателя"
+        lists = {"file": "Documents/ЗаказПокупателя/Forms/ФормаСписка/Ext/Form.xml", "form_name": "ФормаСписка"}
+        lists |= {"module_path": lists["file"].replace(".xml", "/Module.bsl"), "commands": [], "handlers": [event]}
+        lists["attributes"] = [table]
+        items = [
+            {"category": "Catalogs", "object_name": "Контрагенты", "item_name": n}
+            for n in ("Розница", "Служебный", "РозничныйПокупатель")
+        ]
         area = {"region": "Публичные", "line": 1, "end_line": 35, "totals": {"methods": 3, "exports": 3}}
         path = next(p for p, x in rows.SEEN.items() if len(x) > 1)
-        node = {"name": "Курс", "callers": [], "meta": {"exact_rows": 0, "fallback_rows": 0}}
-        tree = {"root": "Курс", "direction": "callers", "depth": 2, "visited": 1, "tree": [node]}
-        ref = {"used_in": "Catalog.Договоры.Owners", "path": "Catalogs/Договоры.xml", "line": 3}
-        kind = {"used_in": "DefinedType.Владелец.Type", "path": "DefinedTypes/Владелец.xml", "line": None}
+        node = {
+            "name": "НикемНеВызывается",
+            "target_hint": None,
+            "callers": [],
+            "meta": {"exact_rows": 0, "fallback_rows": 0},
+        }
+        tree = {"root": node["name"], "direction": "callers", "depth": 2, "visited": 1, "tree": [node]}
         for tool, args, good, *wrong in (
-            ("parse_form", {"object_name": "ЗаказПокупателя"}, forms, forms[1:], [], None),
-            ("parse_form", {"object_name": "ЗаказПокупателя", "form_name": "ФормаСписка"}, forms[1:], []),
-            ("find_predefined", {"object_name": "Контрагенты"}, *([{"item_name": n} for n in x] for x in (("Розница", "Служебный"), ("Служебный",)))),
+            ("parse_form", {"object_name": "Контрагенты"}, forms, forms[1:], [], None, *([forms[0], {**forms[1], k: []}] for k in ("handlers", "attributes")), *([forms[0], {**forms[1], "handlers": [{**event, k: "чужое"}]}] for k in ("element_type", "data_path", "scope"))),
+            ("parse_form", {"object_name": "Контрагенты", "form_name": "ФормаЭлемента"}, forms[1:], [], forms),
+            ("parse_form", {"object_name": "Контрагенты", "handler": "НетТакого"}, [], forms),
+            ("parse_form", {"object_name": "Контрагенты", "handler": "ПриОткрытии"}, forms, forms[1:], [{**forms[0], "attributes": []}, forms[1]]),
+            ("parse_form", {"object_name": "ЗаказПокупателя", "form_name": "ФормаСписка"}, [lists], *([{**lists, "attributes": [{**table, k: x}]}] for k, x in (("main", False), ("main_table", "Document.Оплата"), ("query_text", "")))),
+            ("find_predefined", {"object_name": "Контрагенты"}, items[:2], items[1:], [*items, items[0]]),
             ("get_module_outline", {"path": path, "include_methods": False}, {"path": path, "outline": [area]}, {"path": path, "outline": []}, {}),
-            ("find_call_hierarchy", {"name": "Курс"}, tree, {**tree, "visited": 2}, {**tree, "tree": []}, {**tree, "tree": [{**node, "name": "Прямо"}]}, {**tree, "tree": [{**node, "meta": {"exact_rows": 1, "fallback_rows": 0}}]}),
+            ("find_call_hierarchy", {"name": "НикемНеВызывается"}, tree, {**tree, "visited": 2}, {**tree, "tree": []}, {**tree, "tree": [{**node, "name": "Прямо"}]}, {**tree, "tree": [{**node, "meta": {"exact_rows": 1, "fallback_rows": 0}}]}),
             ("find_definition", {"name": "Курс"}, {"name": "Курс"}, {"name": "Прямо"}),
-            ("find_references_to_object", {"object_ref": "Document.Оплата"}, {"references": [ref]}, {"references": [ref, ref]}, {"references": [kind, kind]}, {"references": [{**ref, "line": 4}]}),
         ):  # fmt: skip
             for v, ok in ((good, True), *((x, False) for x in wrong)):
                 with self.subTest(tool, v=v):
-                    self.assertEqual(sweep.look(Answer(tool, args, "cf", json.dumps(v))) == ([], []), ok)
+                    self.assertEqual(sweep.look(Answer(tool, args, "cf", json.dumps(v)), {}) == ([], []), ok)
+
+    def test_no_filter_hides_a_lost_row(self) -> None:
+        """Строки под отбором посчитаны по файлам. Порядок, если он не обещан, любой: он зависит от диска."""
+        job, word = "ScheduledJobs/ОчисткаВерсий.xml", {"pattern": "Пересчитать"}
+        hits = lambda p, *lines: [{"file": p, "line": n, "text": rows.line_of(p, n).strip()} for n in lines]  # noqa: E731
+        launch, near = hits(effects.CALLS, 2, 6, 7, 12, 16, 17, 29), hits(effects.USES, 22) + hits(effects.PRICES, 11)
+        about = lambda p, **kw: {"module_path": p, "category": rows.owner(p)[0], "object_name": rows.owner(p)[1], **kw}  # noqa: E731
+        area = lambda n, a, b: about(effects.DOC_MODULE, name=n, line=a, end_line=b)  # noqa: E731
+        module = lambda p: {"path": p, "category": rows.owner(p)[0], "object_name": rows.owner(p)[1]}  # noqa: E731
+        note = {"ts_name": None, "attr_name": "Комментарий", "attr_kind": "attribute", "attr_type": ["String"]}
+        field = lambda k, n: {"category": k, "object_name": n, **note}  # noqa: E731
+        rise = lambda n: {"name": n, "event": "BeforeWrite"}  # noqa: E731
+        for tool, args, key, good, alien in (
+            ("grep", word, "", launch + near + hits(job, 3), hits(effects.CALLS, 1)),
+            ("grep", {**word, "path": "CommonModules/Запуск"}, "", launch, hits(job, 3)),
+            ("git_search", {**word, "exclude_path": "CommonModules/Запуск"}, "results", near + hits(job, 3), launch),
+            ("git_search", {**word, "file_types": "bsl"}, "results", launch + near, hits(job, 3)),
+            ("git_search", {**word, "mode": "files"}, "results", [{"file": p} for p in (effects.CALLS, effects.USES, effects.PRICES, job)], [{"file": effects.COMMON}]),
+            ("git_search", {"pattern": "цены.пересчитать()", "ignore_case": True}, "results", launch[:1] + launch[1:2] + hits(effects.CALLS, 16, 17, 21, 29), launch[2:3]),
+            ("git_search", {"pattern": "Цены[.]Пере.+[(]Т", "regex": True}, "results", launch[2:3], launch[:1]),
+            ("safe_grep", {**word, "name_hint": "Запуск"}, "results", launch, near),
+            ("find_callers", {"proc_name": "ОкруглитьСумму"}, "", [{"file": p, "line": n} for p, _, n in sorted(effects.CALLERS["ОкруглитьСумму"][1])], launch),
+            ("find_module", {"name": "цены", "category": "CommonModules"}, "", [module(p) for p in (effects.PRICES, "../ext/CommonModules/др_Цены/Ext/Module.bsl")], [module(effects.CALLS)]),
+            ("find_attributes", {"name": "Комментарий"}, "", [field(*x) for x in (("ChartsOfAccounts", "Хозрасчетный"), ("InformationRegisters", "ЦеныНоменклатуры"))], [field("Documents", "Оплата")]),
+            ("find_event_subscriptions", {"event_filter": "BeforeWrite"}, "", [rise("ПередЗаписьюЗаказа"), rise("ПередЗаписьюЦен")], [rise("ПриЗаписиВладельца")]),
+            ("search_regions", {"query": "Ы"}, "", [area("ОбработчикиСобытий", 1, 19), area("СлужебныеПроцедуры", 21, 28), about(effects.PRICES, name="ПрограммныйИнтерфейс", line=1, end_line=23), about(effects.TRICKY, name="Публичные", line=1, end_line=35)], []),
+        ):  # fmt: skip
+            for got, ok in (
+                (good, True),
+                (good[::-1], tool not in ("safe_grep", "find_module")),
+                (good[1:], False),
+                (good[:-1], False),
+                ([*good, good[0]], False),
+                *([([*good, alien[0]], False)] if alien else []),
+            ):
+                with self.subTest(tool, args=args, rows=len(got)):
+                    v = {key: got, "returned": len(got)} if key else got
+                    a = Answer(tool, args, "cf", json.dumps(v))
+                    self.assertEqual(sweep.look(a, {}) == ([], []), ok, sweep.look(a, {}))
+
+    def test_calls_search_and_profile_are_complete(self) -> None:
+        """Счётчики в ответе верны, а строки не хватает: дерево вызовов, общий поиск, карточка документа, свои методы."""
+        who = [dict(zip(("file", "caller_name", "line"), x)) for x in effects.CALLERS["ОкруглитьСумму"][1]]
+        node = {"name": "ОкруглитьСумму", "target_hint": None}
+        node["callers"] = [{**x, "module_path": x["file"], "level": 1} for x in who]
+        found = []
+        for k, n in (("Catalogs", "Склады"), ("Constants", "ОсновнойСклад"), ("FunctionalOptions", "ВестиСклады"), ("AccumulationRegisters", "ТоварыНаСкладах")):  # fmt: skip
+            about = {"object_name": n, "path": f"{k}/{n}.xml"}
+            detail = {"category": k, "object_name": n, "synonym": rows.MODEL[k, n].syn, "file": about["path"]}
+            found.append({"source_type": "object", **about, "path_kind": "metadata", "detail": detail})
+        mine = [{"path": f"../ext/{effects.COMMON}", "custom_procedures": [{"name": "др_ОкруглитьСумму"}]}]
+        custom = {"object_name": "ОбщегоНазначения", "custom_prefixes": ["др_"]}
+        less = lambda k, x: {**PROFILE, k: (*PROFILE[k][:2], x)}  # noqa: E731
+        order, roles = {"name": ORDER}, PROFILE["roles"][2]
+        keys = (
+            "object_name",
+            "target_method",
+            "target_method_line",
+            "annotation",
+            "extension_name",
+            "extension_purpose",
+        )
+        over = dict(zip((*keys, "extension_method", "ext_line", "module_type", "extension_file"), OVERRIDE[0]))
+        named, job = {"method_name": over["target_method"]}, "ScheduledJobs/ОчисткаВерсий.xml"
+        where = {"pattern": "Пересчитать", "path": "ScheduledJobs"}
+        place = {"file": job, "line": 3, "text": rows.line_of(job, 3)}
+        direct = {"name": "ПередЗаписьюЗаказа", "event": "BeforeWrite", "scope": "exact", "matched_via": "type"}
+        direct |= {"matched_types": ["DocumentObject.ЗаказПокупателя"], "matched_sets": []}
+        by_set = {"name": "ПриЗаписиВладельца", "event": "BeforeDelete", "scope": "set", "matched_via": "set"}
+        by_set |= {"matched_types": [], "matched_sets": ["DefinedType.Владелец"]}
+        for tool, args, v, ok in (
+            ("find_call_hierarchy", {"name": node["name"], "depth": 1}, {"tree": [node]}, True),
+            ("find_call_hierarchy", {"name": node["name"], "depth": 1, "direction": "callers"}, {"tree": [{**node, "callers": node["callers"][1:]}]}, False),
+            ("find_call_hierarchy", {"name": node["name"], "depth": 1}, {"tree": [{**node, "callers": [{**x, "level": 2} for x in node["callers"]]}]}, False),
+            ("find_call_hierarchy", {"name": node["name"], "depth": 1}, {"tree": [{**node, "target_hint": effects.COMMON}]}, False),
+            ("find_callers_context", {"proc_name": node["name"]}, {"callers": who[::-1]}, True),
+            ("find_callers_context", {"proc_name": node["name"]}, {"callers": who[1:]}, False),
+            ("find_callers_context", {"proc_name": node["name"], "limit": 1}, {"callers": who[1:2]}, True),
+            ("find_callers_context", {"proc_name": node["name"], "limit": 1}, {"callers": []}, False),
+            ("search", {"query": "склад", "scope": "objects"}, found, True),
+            ("search", {"query": "склад", "scope": "objects"}, found[1:], False),
+            ("search", {"query": "склад", "scope": "objects"}, [*found, {**found[0], "source_type": "region"}], False),
+            ("search", {"query": "склад", "scope": "objects"}, [found[1], *found[1:]], False),
+            *(("search", {"query": "склад", "scope": "objects"}, [{**found[1], k: found[0][k]}, *found[1:]], False) for k in ("object_name", "path")),
+            *(("search", {"query": "склад", "scope": "objects"}, [{**found[0], k: found[1][k]}, *found[1:]], False) for k in ("object_name", "path")),
+            ("search", {"query": "склад", "limit": 3}, found[1:], True),
+            ("search", {"query": "склад", "scope": "objects"}, [{**found[0], "path_kind": "bsl"}, *found[1:]], False),
+            ("search_objects", {"query": "ВестиСклады"}, [found[2]["detail"]], True),
+            ("search_objects", {"query": "ВестиСклады"}, [{**found[2]["detail"], "synonym": ""}], False),
+            ("find_event_subscriptions", {"object_name": "ЗаказПокупателя"}, [direct, by_set], True),
+            ("find_event_subscriptions", {"object_name": "ЗаказПокупателя"}, [direct, {**by_set, "scope": "exact"}], False),
+            ("find_event_subscriptions", {"object_name": "ЗаказПокупателя"}, [{**direct, "matched_via": "set"}, by_set], False),
+            ("git_search", where, {"results": [place]}, True),
+            ("git_search", where, {"results": [{**place, "text": "Пересчитать"}]}, False),
+            ("get_overrides", named, {"overrides": [over]}, True),
+            ("get_overrides", named, {"overrides": []}, False),
+            ("get_overrides", named, {"overrides": [{**over, "target_method_line": 3}]}, False),
+            ("find_ext_overrides", {"object_name": "Цены"}, {"overrides": [over]}, False),
+            ("find_custom_modifications", custom, {"modifications": mine, "prefixes_used": ["др_"]}, True),
+            ("find_custom_modifications", custom, {"modifications": [], "prefixes_used": ["др_"]}, False),
+            ("find_custom_modifications", custom, {"modifications": mine, "prefixes_used": []}, False),
+            ("get_object_profile", order, PROFILE, True),
+            ("get_object_profile", order, less("roles", roles[1:]), False),
+            ("get_object_profile", {**order, "limit": 1}, less("roles", roles[:1]), False),
+            ("get_object_profile", {**order, "limit": 1}, {k: (*x[:2], x[2][:1]) for k, x in PROFILE.items()}, True),
+            ("get_object_profile", {**order, "limit": 1}, {k: (*x[:2], x[2][:k != "modules"]) for k, x in PROFILE.items()}, False),
+            ("get_object_profile", {**order, "sections": ["роли"]}, {"roles": PROFILE["roles"]}, True),
+            ("get_object_profile", {**order, "sections": ["роли"]}, {}, False),
+            ("get_object_profile", {**order, "sections": ["роли"]}, PROFILE, False),
+        ):  # fmt: skip
+            with self.subTest(tool, args=args), mock.patch.object(narrow, "_profile", lambda v: v):
+                a = Answer(tool, args, "cf", "{}")
+                a.v = v
+                self.assertEqual(narrow.narrow(a, {}) == [], ok, narrow.narrow(a, {}))
+
+    def test_found_files_come_in_any_order(self) -> None:
+        """Файлы показаны в порядке диска, а max_files оставляет любые из них. Остальное в ответе обещано точно."""
+        word, two = {"pattern": "ВФоне"}, {"pattern": "НикемНеВызывается|ВФоне"}
+        use, price = (
+            (effects.USES, 21, "Процедура ВФоне() Экспорт"),
+            (effects.PRICES, 20, "Процедура НикемНеВызывается() Экспорт"),
+        )
+        block = lambda p, n, x: f"  {p} (1 matches):\n    L{n}: {x}"  # noqa: E731
+        head, a, b = "2 matches in 2 files:", block(*use), block(*price)
+        cases = [("grep_summary", two, "\n\n".join(x), ok) for x, ok in (
+            ((head, a, b), True), ((head, b, a), True), ((head, a), False), ((head, a, b, b), False), (("2 matches in 3 files:", a, b), False),
+            ((head, a, b.replace("L20", "L21")), False), ((head, a, b.replace("Цены", "Запуск")), False), ((head, a.replace("(1", "(2"), b), False),
+        )]  # fmt: skip
+        whole = lambda p: "\n".join(f"{n} | {x}" for n, x in enumerate(rows.TEXTS[p].rstrip("\n").split("\n"), 1))  # noqa: E731
+
+        def read(text: Any, note: str, *found: tuple[str, int, str]) -> dict:
+            matches = {p: [{"file": p, "line": n, "text": x}] for p, n, x in found}
+            return {"matches": matches, "files": {p: text(p) for p in matches}, "summary": note}
+
+        near = lambda p: "\n".join(f"L{n}: {rows.line_of(p, n)}" for n in (20, 21, 22))  # noqa: E731
+        both, one = "2 matches in 2 files", "2 matches in 2 files (showing 1, 1 more)"
+        cases += [("grep_read", args, v, ok) for args, v, ok in (
+            (two, read(whole, both, use, price), True), (two, read(whole, both, price, use), True), (two, read(whole, both, use), False),
+            ({**two, "max_files": 1}, read(whole, one, use), True), ({**two, "max_files": 1}, read(whole, one, price), True),
+            ({**two, "max_files": 1}, read(whole, both, use), False), ({**two, "max_files": 1}, read(whole, one), False),
+            ({**two, "max_files": 1}, read(whole, one, use, price), False), ({**two, "max_files": 1}, read(near, one, use), False),
+            ({**word, "context_lines": 1}, read(near, "1 matches in 1 files", use), True),
+            ({**word, "context_lines": 1}, read(lambda p: near(p)[:-20], "1 matches in 1 files", use), False),
+            ({**word, "context_lines": 1}, read(whole, "1 matches in 1 files", use), False),
+        )]  # fmt: skip
+        self.assertEqual(names.value("\n\n".join((head, a, b))), names.value("\n\n".join((head, b, a))))
+        for tool, args, v, ok in cases:
+            with self.subTest(tool, args=args, v=str(v)[:300]):
+                got = sweep.look(Answer(tool, args, "cf", json.dumps(v)), {})
+                self.assertEqual(got == ([], []), ok, got)
 
     def test_cut_answer_is_a_part_of_the_full_one(self) -> None:
         """Ответ с limit сверяется с ответом на тот же вызов без него: записи те же, и ни одна не повторена."""
@@ -1335,10 +1581,28 @@ class Files(unittest.TestCase):
             (cut(row("А"), row("В")), False),
             (cut(row("А"), row("А", reason="другая")), False),
             (cut(row("А"), row("Б"), total=4), False),
+            (cut(row("А")), False),
+            (cut(row("А"), row("Б"), row("Б", reason="другая")), False),
         ):
             with self.subTest(part):
-                self.assertEqual(sweep.beyond(part, every) == [], ok)
-                self.assertEqual(sweep.beyond(part, every["issues"]) == [], ok and part["total"] == 3)
+                self.assertEqual(sweep.beyond(part, every, {"limit": 2}) == [], ok)
+                self.assertEqual(sweep.beyond(part, every["issues"], {"limit": 2}) == [], ok and part["total"] == 3)
+        rights = {"roles": [{"role_name": "Менеджер", "rights": ["Read", "Edit"], "matched_objects": ["а", "б"]}]}
+        for wrong, args, ok in (
+            ({"matched_objects": []}, {"details_limit": 0}, True),
+            ({"matched_objects": [], "rights": ["Read"]}, {"details_limit": 0}, False),
+            ({"matched_objects": ["а"]}, {"details_limit": 0}, False),
+            ({"rights": ["Read"]}, {"limit": 1}, False),
+        ):
+            with self.subTest(wrong, args=args):
+                part = {"roles": [{**rights["roles"][0], **wrong}]}
+                self.assertEqual(sweep.beyond(part, rights, args) == [], ok)
+        for part, args, ok in (
+            (["б", "в"], {"offset": 1}, True),
+            (["в"], {"offset": 1}, False),
+            ([], {"offset": 9}, True),
+        ):
+            self.assertEqual(sweep.beyond(part, ["а", "б", "в"], args) == [], ok)
         lab = Lab([])
         lab.stands["cf"] = mock.Mock()
         lab.stands["cf"].session.show = lambda e: json.dumps([{"role_name": "Чужая" if "limit" in e else "Менеджер"}])
@@ -1348,30 +1612,35 @@ class Files(unittest.TestCase):
 
     def test_counted_lines_are_compared_with_the_files(self) -> None:
         """Список файлов обрезан и по сумме не сходится, поэтому каждая его строка сверяется с самим файлом."""
-        a, b = "CommonModules/Цены/Ext/Module.bsl", effects.CALLS
-        size = lambda p: sum("экспорт" in x.lower() for x in rows.TEXTS[p].split("\n"))  # noqa: E731
-        near = [n for p in rows.METHODS if p in rows.FILES and (n := size(p))]
-        top = [{"file": p, "count": size(p)} for p in (a, b)]
-        good = {"top": top, "groups": [], "occurrences": sum(near), "files_matched": len(near)}
-        good["extensions_included"] = False
+        size = {
+            p: sum("экспорт" in x.lower() for x in rows.TEXTS[p].split("\n")) for p in rows.METHODS if p in rows.FILES
+        }
+        size = {p: n for p, n in size.items() if n}
+        kinds = Counter()
+        for p, n in size.items():
+            kinds[rows.owner(p)[0]] += n
+        first = lambda x, key: [{key: k, "count": n} for k, n in sorted(x.items(), key=lambda x: (-x[1], x[0]))[:2]]  # noqa: E731
+        good = {"top": first(size, "file"), "groups": first(kinds, "key"), "extensions_included": False}
+        good |= {"occurrences": sum(size.values()), "files_matched": len(size)}
+        one, two = good["top"]
         for v, ok in (
             (good, True),
-            ({**good, "top": [top[0], top[0]]}, False),
-            ({**good, "top": [top[0], {**top[1], "count": top[1]["count"] + 1}]}, False),
+            ({**good, "top": [two, one]}, False),
+            ({**good, "top": [one]}, False),
+            ({**good, "top": [one, one]}, False),
+            ({**good, "top": [one, {**two, "count": two["count"] + 1}]}, False),
+            ({**good, "groups": good["groups"][:1]}, False),
             ({**good, "groups": [{"key": "Documents", "count": 1000}]}, False),
-            ({**good, "occurrences": sum(near) + 1}, False),
+            ({**good, "occurrences": good["occurrences"] + 1}, False),
+            ({**good, "files_matched": len(size) + 1}, False),
         ):
             answer = Answer("count_matches", {"pattern": "Экспорт", "top": 2}, "cf", json.dumps(v))
             with self.subTest(v):
-                self.assertEqual(sweep.look(answer) == ([], []), ok)
-        line = {"file": a, "line": 3, "text": rows.line_of(a, 3)}
-        for found, ok in (([line], True), ([line, line], False)):
-            answer = Answer("grep_read", {"pattern": "а", "max_files": 1}, "cf", json.dumps({"matches": {a: found}}))
-            self.assertEqual(sweep.look(answer) == ([], []), ok)
+                self.assertEqual(sweep.look(answer, {}) == ([], []), ok)
         for word, flag, ok in (("Deny", False, True), ("Deny", True, False), ("Allow", True, False)):
             v = {"document": "Черновик", "posting": word, "is_postable": flag}
             answer = Answer("find_register_movements", {"document_name": "Черновик"}, "cf", json.dumps(v))
-            self.assertEqual(sweep.look(answer) == ([], []), ok)
+            self.assertEqual(sweep.look(answer, {}) == ([], []), ok)
 
     def test_twin_is_described_right(self) -> None:
         """Из двух одноимённых объектов назван один: это известная ошибка, а сведения о нём всё равно сверяются."""
@@ -1448,37 +1717,136 @@ class Files(unittest.TestCase):
                 found = self.replay(checks.calls, {("cf", "find_callers_context"): {"callers": got}})
                 self.assertEqual((found[cid + ".лишние"], found[cid + ".остальные"]), want)
 
+    def test_references_and_usages_are_compared_with_the_files(self) -> None:
+        """Потеря, повтор с другим видом и чужой файл заметны, хотя счётчики ответа подогнаны под строки."""
+        full = lambda ref, *kinds: [x._asdict() for x in refs.LINKS[ref] if not kinds or x.kind in kinds]  # noqa: E731
+        uses = lambda ref, *kinds: [x._asdict() for x in refs.USED[ref] if not kinds or x.kind in kinds]  # noqa: E731
+        store, unseen = (
+            "Catalog.Склады",
+            {"used_in": "Sequence.Партии.Dimension.Склад.Type", "path": "Sequences/Партии.xml"},
+        )
+        types = [x for x in full(store) if x["kind"] not in refs.INDEXED]
+        for tool, key, args, stand, good in (
+            ("find_references_to_object", "references", {"object_ref": store}, "cf", full(store)),
+            ("find_references_to_object", "references", {"object_ref": "Справочник.Склады"}, "cf", full(store)),
+            ("find_references_to_object", "references", {"object_ref": store, "kinds": ["attribute_type"]}, "cf", full(store, "attribute_type")),
+            ("find_references_to_object", "references", {"object_ref": store}, "cf-live", types),
+            ("find_code_usages", "usages", {"object_ref": store}, "cf", uses(store)),
+            ("find_code_usages", "usages", {"object_ref": store, "kind": "query"}, "cf", uses(store, "query")),
+        ):  # fmt: skip
+            alien = {**good[0], "path": "Catalogs/Номенклатура.xml"}
+            for got, ok in (
+                (good, True),
+                (good[::-1], True),
+                (good[1:], False),
+                (good[:-1], False),
+                ([*good, good[0]], False),
+                ([*good[1:], alien], False),
+                ([*good[:-1], {**good[-1], "kind": "owner"}], False),
+                ([*good, {**good[-1], "kind": "owner"}], False),
+            ):
+                with self.subTest(tool, args=args, stand=stand, got=got):
+                    v = {"object": store, key: got, "total": len(got), "by_kind": dict(Counter(x["kind"] for x in got))}
+                    self.assertEqual(sweep.look(Answer(tool, args, stand, json.dumps(v)), {}) == ([], []), ok)
+        v = {"object": "Document.Склады", "usages": uses(store)}  # ответ о тёзке другого вида
+        a = Answer("find_code_usages", {"object_ref": store}, "cf", json.dumps(v))
+        self.assertNotEqual(sweep.look(a, {})[1], [])
+        for limit, ok in ((1, True), (2, False)):
+            a = Answer(
+                "find_code_usages", {"object_ref": store, "limit": limit}, "cf", json.dumps({"usages": uses(store)[:1]})
+            )
+            self.assertEqual(narrow.narrow(a, {}) == [], ok)
+        lost = {("cf", "find_references_to_object"): {"references": full("Constant.ОсновнойСклад")[1:]}}
+        found = self.replay(checks.references, lost)
+        self.assertEqual([found[f"ref.Constant.ОсновнойСклад.{x}"] for x in ("все", "лишние")], ["fail", "pass"])
+        fixed = [*full(store), {**unseen, "kind": "attribute_type", "line": None}]  # известная ошибка исправлена
+        for args, got, ok in (
+            ({}, fixed, True),
+            ({"limit": 2}, full(store)[:2], True),
+            ({"limit": 2}, full(store)[:1], False),
+            ({"include_code": True}, full(store), True),
+        ):
+            for code, right in ((uses(store), ok), (uses(store)[1:], ok and "include_code" not in args)):
+                v = {"references": got, "code_usages": code}
+                a = Answer("find_references_to_object", {"object_ref": store, **args}, "cf", json.dumps(v))
+                self.assertEqual(narrow.narrow(a, {}) == [], right, args)
+
     def test_usage_check_does_not_pass_on_a_refusal(self) -> None:
-        for got, want in (({"usages": []}, "pass"), ("!сбой", "fail")):
+        good = {"usages": [x._asdict() for x in refs.USED["Catalog.Договоры"]]}
+        for got, want in ((good, "pass"), ({"usages": []}, "fail"), ("!сбой", "fail")):
             found = self.replay(checks.references, {("cf", "find_code_usages"): got})
             self.assertEqual(found["usage.Catalog.Договоры"], want)
+
+    def test_promised_order(self) -> None:
+        """Порядок, который обещает docs/HELPERS.md, и порядок внутри файла: у остальных ответов он может быть любым."""
+        near = ("CommonModules/Цены.xml", "InformationRegisters/ЦеныНоменклатуры.xml", effects.PRICES)
+        prices, sets = effects.PRICES, "InformationRegisters/ЦеныНоменклатуры/Ext/RecordSetModule.bsl"
+        paths = lambda *x: [{"path": p} for p in x]  # noqa: E731
+        both = paths(*(f"Catalogs/Контрагенты/Ext/{x}Module.bsl" for x in ("Object", "Manager")))
+        things = [("Цены", ""), ("ЦеныНоменклатуры", ""), ("Прайс", "Все цены"), ("Прочее", "")]
+        issues = [{"file": effects.CALLS, "line": n, "target": "А"} for n in (2, 9)]
+        order = {"category": "Documents", "object_name": "ЗаказПокупателя"}
+        lines = [{"line": 1}, {"line": 9}]
+        for tool, args, wrap, right in (
+            ("find_files", {"name": "Цены.xml"}, "", [near[0], near[2]]),
+            ("find_files", {"name": "Цены"}, "", [*near]),
+            ("find_register_writers", {}, "declared_documents", ["ЗаказПокупателя", "Черновик"]),
+            ("find_module", {"name": "Контрагенты"}, "", both),
+            ("find_module", {"name": "Цены"}, "", paths(prices, "Catalogs/Контрагенты/Ext/ObjectModule.bsl")),
+            ("find_module", {"name": "Цен"}, "", paths(prices, sets)),
+            ("find_by_type", {}, "", paths(prices, sets, "../ext/CommonModules/др_Цены/Ext/Module.bsl")),
+            ("search_objects", {"query": "Цены"}, "", [{"object_name": n, "synonym": x} for n, x in things]),
+            ("find_unresolved_calls", {}, "issues", issues),
+            ("find_unresolved_calls", {}, "issues", [issues[1], {**issues[0], "owner": "extension:Доработки"}]),
+            ("find_exports", {}, "", lines),
+            ("get_module_outline", {}, "outline", lines),
+            ("get_module_outline", {}, "outline", [{"line": 1, "children": [{"line": 2, "methods": lines}]}]),
+        ):  # fmt: skip
+            back = (
+                json.loads(json.dumps(right).replace('"line": 9', '"line": 0'))
+                if len(right) == 1
+                else [*right[:-2], right[-1], right[-2]]
+            )
+            for got, ok in ((right, True), (back, False)):
+                with self.subTest(tool, args=args, got=got):
+                    a = Answer(tool, args, "cf", json.dumps({**order, wrap: got} if wrap else got))
+                    rule = narrow.RULES.get(tool) or (lambda a, tool=tool: narrow.TABLES[tool].order(a, a.v))
+                    self.assertEqual(rule(a) == [], ok)
+        for tool, right in (("find_files", [*near]), ("find_by_type", paths(prices, sets))):
+            a = Answer(tool, {"name": "Цены"}, "cf-live", json.dumps(right[::-1]))  # без индекса порядок задаёт диск
+            self.assertEqual(narrow.find_files(a) if tool == "find_files" else narrow.TABLES[tool].order(a, a.v), [])
 
     def test_answers_for_edt_are_checked_row_by_row(self) -> None:
         file = "Catalogs/Контрагенты/Контрагенты.mdo"
         line = next(
             n for n, x in enumerate(rows.EDT[file].split("\n"), 1) if "<owners>" in x or "CatalogRef.Договоры" in x
         )
-        good = {"used_in": "Catalog.Контрагенты.Attribute.ОсновнойДоговор.Type", "path": file, "line": line}
+        links = [x._asdict() for x in refs.LINKS["Catalog.Договоры"]]
+        edt = lambda x: re.sub(r"/(\w+)\.xml$", r"/\1/\1.mdo", x["path"])  # noqa: E731
+        good, *rest = [{**x, "path": edt(x), "line": None} for x in links]
+        self.assertEqual(good["path"], file)
+        good["line"] = line
         for wrong, ok in (
-            ([], True),
-            ([good], False),
+            ([good], True),
+            ([], False),
+            ([good, good], False),
             ([{**good, "path": "Catalogs/НетТакого/НетТакого.mdo"}], False),
             ([{**good, "path": "Catalogs/Контрагенты.xml", "line": None}], False),
             ([{**good, "line": line + 1}], False),
         ):
             with self.subTest(wrong):
-                raw = json.dumps({"references": [good, *wrong]})
+                raw = json.dumps({"references": [*wrong, *rest]})
                 a = Answer("find_references_to_object", {"object_ref": "Catalog.Договоры"}, "edt", raw)
-                self.assertEqual(sweep.look(a) == ([], []), ok)
+                self.assertEqual(sweep.look(a, {}) == ([], []), ok, sweep.look(a, {}))
 
     def test_text_is_compared_line_by_line(self) -> None:
         body = "16 | Функция Курс(Знач Валюта) Экспорт\n17 | \tВозврат 1;\n18 | КонецФункции"
         tree = "Documents\n├── ЗаказПокупателя.xml\n├── Оплата.xml\n└── Черновик.xml"
         found = "1 matches in 1 files:\n\n  CommonModules/Цены/Ext/Module.bsl (1 matches):\n    L17: Возврат 1;"
-        file = "\n".join(f"{n:>2} | {x}" for n, x in enumerate(rows.TEXTS[checks.PRICES].rstrip("\n").split("\n"), 1))
+        file = "\n".join(f"{n:>2} | {x}" for n, x in enumerate(rows.TEXTS[effects.PRICES].rstrip("\n").split("\n"), 1))
         for tool, args, text in (
-            ("read_procedure", {"path": checks.PRICES, "proc_name": "Курс"}, body),
-            ("read_file", {"path": checks.PRICES}, file),
+            ("read_procedure", {"path": effects.PRICES, "proc_name": "Курс"}, body),
+            ("read_file", {"path": effects.PRICES}, file),
             ("tree", {"path": "Documents", "max_depth": 1}, tree),
             ("grep_summary", {"pattern": "Возврат 1", "path": "CommonModules/Цены"}, found),
         ):
@@ -1490,7 +1858,8 @@ class Files(unittest.TestCase):
                 ([first, *(re.sub(r"^ *\d+ \| |^[├└]── |^    L\d+: ", "", x) for x in rest)], False),
             ):
                 with self.subTest(tool, lines=len(lines)):
-                    self.assertEqual(rows.partial(Answer(tool, args, "cf", json.dumps("\n".join(lines)))) == [], ok)
+                    a = Answer(tool, args, "cf", json.dumps("\n".join(lines)))
+                    self.assertEqual(sweep.look(a, {})[1] == [], ok)
 
     def test_cut_mark_does_not_excuse_lost_rows(self) -> None:
         got = self.replay(checks.text, {("cf", "safe_grep"): {"results": [], "truncated": True}}, safe_grep={})
@@ -1517,10 +1886,13 @@ class Files(unittest.TestCase):
             "name": "Курс",
             "params": ["Валюта"],
             "param_types": ["Строка", "Строка"],
-            "module_path": checks.PRICES,
+            "module_path": effects.PRICES,
         }
         self.assertEqual(rows.odd([method]), [])
         self.assertEqual(rows.odd([{**method, "param_info": [{"optional": False}] * 2}]), [])
+        line = {"file": effects.PRICES, "line": 3, "text": rows.line_of(effects.PRICES, 3)}
+        self.assertEqual(rows.odd({"matches": {effects.PRICES: [line]}}), [])
+        self.assertTrue(rows.odd({"matches": {effects.PRICES: [line, line]}}))
         for wrong in ([method, method], [{**method, "params": ["Валюта", "Валюта"]}]):
             self.assertTrue(rows.odd(wrong))
         section = {"status": "ok", "summary": {}, "items": []}
@@ -1578,11 +1950,11 @@ class Files(unittest.TestCase):
     def test_wrong_rows_do_not_hide_behind_right_ones(self) -> None:
         """Верная строка есть, рядом неверная о том же: проверка обязана не пройти, а без неверной - пройти."""
         goods = {"object_name": "Номенклатура", "category": "Catalogs", "synonym": "Номенклатура", "owner": "main"}
-        module = {"path": checks.PRICES, "category": "CommonModules", "object_name": "Цены", "form_name": None}
-        price = {"file": checks.PRICES, "line": 11}
+        module = {"path": effects.PRICES, "category": "CommonModules", "object_name": "Цены", "form_name": None}
+        price = {"file": effects.PRICES, "line": 11}
         fields = [{"name": x[0]} for x in next(o for o in model.OBJECTS if o.name == "Договоры").attrs]
-        uses = {"path": checks.USES, "kind": "manager", "line": 5}
-        link = {"used_in": "FunctionalOption.ВестиСклады.Location", "path": "FunctionalOptions/ВестиСклады.xml"}
+        uses = refs.USED["Constant.ОсновнойСклад"][0]._asdict()
+        links = [x._asdict() for x in refs.LINKS["Constant.ОсновнойСклад"]]
         for step, cid, tool, wrap, right, wrong in (
             (
                 checks.objects,
@@ -1602,7 +1974,7 @@ class Files(unittest.TestCase):
             ),
             (
                 checks.modules,
-                f"module.{names.path(checks.PRICES)}.поиск",
+                f"module.{names.path(effects.PRICES)}.поиск",
                 "find_module",
                 None,
                 [module],
@@ -1610,7 +1982,7 @@ class Files(unittest.TestCase):
             ),
             (
                 checks.modules,
-                f"definition.{names.path(checks.PRICES)}.Пересчитать",
+                f"definition.{names.path(effects.PRICES)}.Пересчитать",
                 "find_definition",
                 "definitions",
                 [price],
@@ -1622,15 +1994,15 @@ class Files(unittest.TestCase):
                 "find_code_usages",
                 "usages",
                 [uses],
-                {**uses, "path": checks.CALLS, "line": 2},
+                {**uses, "path": effects.CALLS, "line": 2},
             ),
             (
                 checks.references,
                 "ref.Constant.ОсновнойСклад.лишние",
                 "find_references_to_object",
                 "references",
-                [link],
-                {**link, "path": "Roles/Менеджер.xml"},
+                links,
+                {**links[0], "path": "Roles/Менеджер.xml"},
             ),
         ):
             for reply_rows, want in ((right, "pass"), ([*right, wrong], "fail"), ([wrong, *right], "fail")):

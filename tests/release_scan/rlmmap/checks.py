@@ -8,10 +8,11 @@ import traceback
 from pathlib import Path
 from typing import Any
 
-from . import bsltext, model as m, names
-from .effects import BASE, CALLS, COMMON, DOC_MODULE, EFFECTS, BY_OBJECT, INDEX_ONLY, ORDERS, PRICES, USES
+from . import bsltext, model as m, names, refs
+from .effects import BASE, BY_OBJECT, CALLERS, CALLS, EFFECTS, INDEX_ONLY, USES
 from .flaws import FLAWS, mend
 from .lab import Answer, Lab, code
+from .narrow import narrow
 from .rows import EXT_FILES, FILES, line_of, owner
 from .server import Down, Server
 from .sweep import known_names
@@ -365,38 +366,10 @@ def modules(lab: Lab) -> None:
 
 def calls(lab: Lab) -> None:
     """Кто вызывает метод: ответ известен заранее."""
-    truth = {  # цель: (подсказка, {(модуль, вызывающий, строка)})
-        "Пересчитать": (
-            "Цены",
-            {
-                (CALLS, "Прямо", 2),
-                (CALLS, "ДваРаза", 6),
-                (CALLS, "ДваРаза", 7),
-                (CALLS, "ЧерезПеременную", 12),
-                (CALLS, "ДругимРегистром", 21),
-                (USES, "ВФоне", 22),
-            },
-        ),
-        "ОкруглитьСумму": (
-            "ОбщегоНазначения",
-            {
-                (COMMON, "ПередатьДанные", 13),
-                (ORDERS, "РассчитатьСумму", 4),
-                ("../ext/CommonModules/др_Цены/Ext/Module.bsl", "др_Скидка", 3),
-            },
-        ),
-        "ОбработатьЗаказ": (
-            "РаботаСЗаказами",
-            {(ORDERS, "ПередЗаписьюЗаказа", 26), (DOC_MODULE, "ОбработкаПроведения", 10)},
-        ),
-        "СформироватьПроводки": ("", {(DOC_MODULE, "ОбработкаПроведения", 16)}),
-        "Курс": ("Цены", {(PRICES, "Пересчитать", 12)}),
-        "НикемНеВызывается": ("Цены", set()),
-    }
     for stand in ("cf", "cf-live"):
         if stand not in lab.stands:
             continue
-        for target, (hint, want) in truth.items():
+        for target, (hint, want) in CALLERS.items():
             for h in {"", hint}:
                 a = lab.call("find_callers_context", {"proc_name": target, "module_hint": h}, stand)
                 tag = f"{stand}.{target}" + (".с подсказкой" if h else "")
@@ -680,127 +653,85 @@ TWIN: dict[str, dict[str, Any]] = {
 }
 
 
-REFS = {
-    "Catalog.Контрагенты": {
-        "Document.ЗаказПокупателя.Attribute.Контрагент": 0,
-        "Task.ЗадачаИсполнителя.AddressingAttribute.Исполнитель": 0,
-        "Subsystem.Продажи": 0,
-        "Subsystem.Розница": 0,
-        "ExchangePlan.Филиалы": 0,
-        "DefinedType.Владелец": 0,
-        "ChartOfCharacteristicTypes.ВидыСубконто": 0,
-        "FilterCriterion.ПоКонтрагенту": 0,
-        "CommonAttribute.Филиал": 0,
-        "Catalog.Договоры": 0,
-        "EventSubscription.ПриЗаписиВладельца": 0,
-        "SessionParameter.ТекущийПользователь": 1,
-        "FunctionalOptionsParameter.ОрганизацияФО": 1,
-    },
-    "Catalog.Номенклатура": {
-        "Document.ЗаказПокупателя.TabularSection.Товары.Attribute.Номенклатура": 0,
-        "InformationRegister.ЦеныНоменклатуры.Dimension.Номенклатура": 0,
-        "AccumulationRegister.ТоварыНаСкладах.Dimension.Номенклатура": 0,
-        "CommonCommand.ПоказатьОстатки": 0,
-        "Subsystem.Склад": 0,
-    },
-    "Catalog.Склады": {
-        "Constant.ОсновнойСклад": 0,
-        "Document.ЗаказПокупателя.Attribute.Склад": 0,
-        "FunctionalOption.ВестиСклады": 0,
-        "Sequence.Партии": 1,
-    },
-    "Catalog.Договоры": {"Catalog.Контрагенты.Attribute.ОсновнойДоговор": 0, "Document.ЗаказПокупателя.BasedOn": 0},
-    "Enum.ВидыЦен": {
-        "Catalog.Номенклатура.Attribute.ВидЦены": 0,
-        "InformationRegister.ЦеныНоменклатуры.Dimension.ВидЦены": 0,
-    },
-    "Document.ЗаказПокупателя": {
-        "BusinessProcess.Согласование.Attribute.Предмет": 0,
-        "DocumentJournal.ЖурналПродаж": 0,
-        "Subsystem.Продажи": 0,
-        "DefinedType.Владелец": 0,
-        "EventSubscription.ПередЗаписьюЗаказа": 0,
-        "FilterCriterion.ПоКонтрагенту": 0,
-        "Role.Менеджер": 0,
-        "Sequence.Партии": 1,
-    },
-    "AccumulationRegister.ТоварыНаСкладах": {"Document.ЗаказПокупателя": 0, "Subsystem.Склад": 0, "Sequence.Партии": 1},
-    "ChartOfAccounts.Хозрасчетный": {"AccountingRegister.Хозрасчетный": 0, "Subsystem.Администрирование": 0},
-    "ChartOfCharacteristicTypes.ВидыСубконто": {"ChartOfAccounts.Хозрасчетный": 0},
-    "Constant.ОсновнойСклад": {
-        "FunctionalOption.ВестиСклады": 0,
-        "ExchangePlan.Филиалы": 0,
-        "Subsystem.Администрирование": 0,
-    },
-    "Task.ЗадачаИсполнителя": {"BusinessProcess.Согласование": 0},
-    "CommonModule.ОбщегоНазначения": {"EventSubscription.ПриЗаписиВладельца": 0, "ScheduledJob.ЗагрузкаКурсов": 0},
-    "InformationRegister.ЦеныНоменклатуры": {"EventSubscription.ПередЗаписьюЦен": 0, "Task.ЗадачаИсполнителя": 0},
-    "ChartOfCalculationTypes.ОсновныеНачисления": {"CalculationRegister.Начисления": 0},
+# Объекты, о которых спрашивают find_references_to_object, и кто их называет, а программа этого пока не видит: по
+# проверке на каждую такую ссылку, все описаны в known_issues.json. Остальные ссылки посчитаны по файлам, см. refs.
+REFS: dict[str, tuple[str, ...]] = {
+    "Catalog.Контрагенты": ("SessionParameter.ТекущийПользователь", "FunctionalOptionsParameter.ОрганизацияФО"),
+    "Catalog.Номенклатура": (),
+    "Catalog.Склады": ("Sequence.Партии",),
+    "Catalog.Договоры": (),
+    "Enum.ВидыЦен": (),
+    "Document.ЗаказПокупателя": ("Sequence.Партии",),
+    "AccumulationRegister.ТоварыНаСкладах": ("Document.ЗаказПокупателя", "Sequence.Партии"),
+    "ChartOfAccounts.Хозрасчетный": (),
+    "ChartOfCharacteristicTypes.ВидыСубконто": (),
+    "Constant.ОсновнойСклад": (),
+    "Task.ЗадачаИсполнителя": (),
+    "CommonModule.ОбщегоНазначения": ("EventSubscription.ПриЗаписиВладельца", "ScheduledJob.ЗагрузкаКурсов"),
+    "InformationRegister.ЦеныНоменклатуры": ("Task.ЗадачаИсполнителя",),
+    "ChartOfCalculationTypes.ОсновныеНачисления": (),
 }
 
 
+USES_OF = ("Catalog.Контрагенты", "Document.ЗаказПокупателя", "Catalog.Номенклатура", "Constant.ОсновнойСклад")
+USES_OF += ("Catalog.Склады", "Enum.ВидыЦен", "Catalog.Договоры", "InformationRegister.ЦеныНоменклатуры")
+USES_OF += ("AccumulationRegister.ТоварыНаСкладах",)
+
+
+def _compared(a: Answer) -> list[str]:
+    """Чем ответ отличается от эталона. Отказ и пустой ответ - тоже отличие."""
+    return [f"вместо ответа {a.raw}"] if a.error or not a.v else narrow(a, {})
+
+
 def references(lab: Lab) -> None:
-    for target, sources in REFS.items():
+    for target, unseen in REFS.items():
         a = lab.call("find_references_to_object", {"object_ref": target})
+        kw: dict[str, Any] = {"tool": a.tool, "param": "object_ref", "call": a}
         with lab.part(f"ref.{target}.лишние", a):
             used = [r["used_in"] for r in (a.v or {}).get("references", [])]
-            for s in sources:
+            for s in unseen:
                 lab.add(
                     f"ref.{target}.{s}",
                     f"{target}: ссылка из {s}",
-                    any(u == s or u.startswith(s + ".") or u.startswith(s) for u in used),
-                    tool="find_references_to_object",
-                    param="object_ref",
+                    any(u == s or u.startswith(s + ".") for u in used),
                     cause="reference-missing",
-                    call=a,
-                    expected=f"{s}",
+                    expected=s,
                     actual="есть только: " + ", ".join(used),
+                    **kw,
                 )
-            # у подписки на все справочники сразу тип задан множеством, имени объекта в файле нет
-            alien = [
-                r["used_in"]
-                for r in (a.v or {}).get("references", [])
-                if "SourceTypeSet" not in r["used_in"]
-                and target.split(".")[1] not in str((FILES | EXT_FILES).get(r["path"], ""))
-            ]
-            lab.add(
-                f"ref.{target}.лишние",
-                f"{target}: среди ссылок нет чужих",
-                not a.error and not alien,
-                tool="find_references_to_object",
-                param="object_ref",
-                cause="reference-extra",
-                call=a,
-                expected="в каждом названном файле есть имя объекта",
-                actual="лишние: " + ", ".join(alien) if alien else "",
-            )
-    uses = {
-        "Catalog.Контрагенты": {("manager", 2)},
-        "Document.ЗаказПокупателя": {("manager", 3)},
-        "Catalog.Номенклатура": {("ref_type", 4)},
-        "Constant.ОсновнойСклад": {("manager", 5)},
-        "Catalog.Склады": {("metadata", 7), ("query", 31)},
-        "Enum.ВидыЦен": {("manager", 8)},
-        "Catalog.Договоры": set(),
-        "InformationRegister.ЦеныНоменклатуры": {("manager", 17)},
-        "AccumulationRegister.ТоварыНаСкладах": {("query", 30)},
-    }
-    for target, want in uses.items():
+            bad = _compared(a)
+            for name, cause, title, rows in (
+                ("все", "reference-missing", "ни одна ссылка не потеряна", [x for x in bad if x[:6] != "лишнее"]),
+                (
+                    "лишние",
+                    "reference-extra",
+                    "среди ссылок нет чужих и повторов",
+                    [x for x in bad if x[:6] == "лишнее"],
+                ),
+            ):
+                lab.add(
+                    f"ref.{target}.{name}",
+                    f"{target}: {title}",
+                    not rows,
+                    cause=cause,
+                    expected="те же ссылки, что в файлах эталона",
+                    actual="; ".join(rows),
+                    **kw,
+                )
+    for target in USES_OF:
         a = lab.call("find_code_usages", {"object_ref": target})
         with lab.part(f"usage.{target}", a):
-            found = [(u["path"], u["kind"], u["line"]) for u in (a.v or {}).get("usages", [])]
-            got = {(kind, line) for path, kind, line in found if path == USES}
-            alien = [x for x in found if x[0] != USES and target.split(".")[1] not in line_of(x[0], x[2])]
+            bad = _compared(a)
             lab.add(
                 f"usage.{target}",
                 f"{target}: использования в коде",
-                not a.error and got == want and not alien,
+                not bad,
                 tool="find_code_usages",
                 param="object_ref",
                 cause="usage-wrong",
                 call=a,
-                expected=str(sorted(want)),
-                actual=str(sorted(got)) + (f"; лишние {alien}" if alien else ""),
+                expected="; ".join(map(str, refs.USED[target])),
+                actual="; ".join(bad),
             )
 
 
@@ -829,7 +760,7 @@ FACTS: list[tuple[str, str, str, dict[str, Any], Any, str]] = [
         "Предопределённые: и вложенные в группу",
         "find_predefined",
         {"object_name": "Контрагенты"},
-        lambda v: [x["item_name"] for x in v] == ["Розница", "РозничныйПокупатель", "Служебный"],
+        lambda v: sorted(x["item_name"] for x in v) == ["Розница", "РозничныйПокупатель", "Служебный"],
         "три элемента, один из них в группе",
     ),
     (

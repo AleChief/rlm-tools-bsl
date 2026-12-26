@@ -41,6 +41,11 @@ CASES = {
     "stranger": (1, [], "names.search_objects"),
     "owner": (1, [], "rows.search_methods"),
     "extra": (1, [], "whole.plan"),
+    "filter_lost": (1, [], "rows.git_search"),
+    "summary_lost": (1, [], "rows.grep_summary"),
+    "ref_lost": (1, [], "ref.Constant.ОсновнойСклад.все"),
+    "usage_twice": (1, [], "usage.Catalog.Договоры"),
+    "order": (1, [], "rows.find_module"),
     "noise": (1, [], "server.stdout"),
     "param_once": (0, [], "Нестабильно, в одном прогоне из двух  schema.rlm_start.effort"),
     "field_once": (0, [], "Нестабильно, в одном прогоне из двух  field.find_path._meta.visited_cap"),
@@ -59,9 +64,9 @@ CASES = {
     "bad_release": (4, ["--release", "0.0.1"], "Не удалось поставить"),
 }
 # что посредник портит и только ли в первом прогоне
-SPOILS = {"killed_once", "hung", "slow", "no_start", "edt_down", "http_once", "param", "helper_param", "enum", "tool", "helper", "type", "field", "empty", "wrong", "stranger", "owner", "extra", "noise", "param_once", "field_once", "accepted", "enum_null", "list_new", "list_lost", "accepted_other"}
+SPOILS = {"killed_once", "hung", "slow", "no_start", "edt_down", "http_once", "param", "helper_param", "enum", "tool", "helper", "type", "field", "empty", "wrong", "stranger", "owner", "extra", "filter_lost", "summary_lost", "ref_lost", "usage_twice", "order", "noise", "param_once", "field_once", "accepted", "enum_null", "list_new", "list_lost", "accepted_other"}
 # помощники, чьи ответы он портит
-SPOILED = {"find_path", "find_exports", "find_enum_values", "search_objects", "search_methods", "find_exchange_plan_content", "find_attributes"}
+SPOILED = {"find_path", "find_exports", "find_enum_values", "search_objects", "search_methods", "find_exchange_plan_content", "find_attributes", "git_search", "grep_summary", "find_references_to_object", "find_code_usages", "find_module"}
 
 
 # ─────────────────────────── посредник ───────────────────────────
@@ -126,6 +131,20 @@ def spoil(name: str, method: str, helper: str, answer: dict) -> None:
                 row["owner"] = "extension:Чужое"
         if name == "extra" and helper == "find_exchange_plan_content" and x and isinstance(x, list):  # объект есть, но не в плане
             x.append({"ref": "Catalog.Склады", "auto_record": False})
+        if name == "filter_lost" and helper == "git_search" and x.get("results"):  # счётчик поправлен вместе с потерей
+            x["results"].pop()
+            x["returned"] -= 1
+        if name == "summary_lost" and helper == "grep_summary" and "\n" in x:
+            x = x[: x.rindex("\n")]
+        if name == "ref_lost" and helper == "find_references_to_object" and x.get("references"):  # оба счётчика поправлены
+            kind = x["references"].pop()["kind"]
+            x["total"] -= 1
+            x["by_kind"][kind] -= 1
+            x["by_kind"] = {k: n for k, n in x["by_kind"].items() if n}
+        if name == "usage_twice" and helper == "find_code_usages" and len(x.get("usages", [])) > 1:  # вместо второй - первая
+            x["usages"][1] = {**x["usages"][0], "kind": x["usages"][1]["kind"]}
+        if name == "order" and helper == "find_module" and isinstance(x, list):
+            x.reverse()
         v["stdout"] = json.dumps(x, ensure_ascii=False) + "\n"
     else:
         return
