@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from . import model
-from .lab import Lab, norm, shape
+from .lab import Lab, norm
 from .server import Server, Session, answer, clean_env, crashed, serve, traces
 from .stands import lay, write
 
@@ -39,8 +39,26 @@ def run(lab: Lab, venv: Path, box: Path) -> None:
 
 
 def tools(lab: Lab, s: Server, root: str) -> None:
-    def call(tool: str, keep: bool = True, wrong: bool = False, **args: Any) -> tuple[bool, Any, dict]:
-        """keep: запомнить ответ для сравнения версий. Опрос состояния не запоминается: он зависит от скорости.
+    odd: list[str] = []  # признак отказа расходится с содержанием ответа
+
+    def name(about: dict) -> str:
+        """Запись вызова без номера сессии: у каждого прогона он свой."""
+        return "mcp " + re.sub(r'("(?:session_id|sid)": )"[^"]+"', r'\1"…"', about["code"])
+
+    def judge(tool: str, bad: bool, v: dict[str, Any], about: dict, deny: bool = False) -> None:
+        """Запомнить поля удачного ответа и сверить признак отказа с содержанием."""
+        if bad and not v.get("error") and not v.get("approval_required"):  # просьбу о пароле можно назвать и отказом
+            odd.append(f"isError: true у верного ответа: {name(about)[:160]}")
+        elif v.get("error"):
+            if not deny:
+                odd.append(f"error в ответе на верный вызов: {name(about)[:160]}: {str(v['error'])[:100]}")
+        elif not bad:
+            lab.remember(tool, name(about), v)
+
+    def call(
+        tool: str, keep: bool = True, wrong: bool = False, deny: bool = False, poll: bool = False, **args: Any
+    ) -> tuple[bool, Any, dict]:
+        """keep: запомнить и текст ответа. deny: здесь ждут отказа. poll: опрос состояния, его ответ зависит от скорости.
         wrong: значение заведомо негодное. Если его приняли, это ошибка, и требовать того же потом нельзя."""
         bad, text = s.tool(tool, args)
         v = answer(text)
@@ -49,14 +67,14 @@ def tools(lab: Lab, s: Server, root: str) -> None:
             lab.count += 1
             for p in args:
                 lab.used[tool, p] = lab.used.get((tool, p), 0) + 1
-            for p, x in show.items() if not (wrong or bad or "error" in v) else ():
+            for p, x in show.items() if not (wrong or bad or v.get("error")) else ():  # error: null - не отказ
                 near = {norm(i)[:200] for i in (x if isinstance(x, list) else [x]) if isinstance(i, str)}
                 lab.took.setdefault(f"{tool}.{p}", set()).update(near)
         about = {"tool": tool, "args": show, "code": json.dumps({"tool": tool, "arguments": show}, ensure_ascii=False)}
-        key = "mcp " + re.sub(r'("(?:session_id|sid)": )"[^"]+"', r'\1"…"', about["code"])
-        if keep and key not in lab.snap:
-            lost = bad or "error" in v or not text
-            lab.save(key, tool, show, "", norm(text), None if lost else shape(v))
+        if keep and not poll and name(about) not in lab.snap:
+            lab.save(name(about), tool, show, "", norm(text))
+        if not poll:
+            judge(tool, bad, v, about, deny or wrong)
         return bad, v, about
 
     def check(
@@ -68,9 +86,10 @@ def tools(lab: Lab, s: Server, root: str) -> None:
         want: str,
         sev: str = "major",
         cause: str = "server-wrong",
+        deny: bool = False,
         **args: Any,
     ) -> Any:
-        bad, v, about = call(tool, wrong=cause == "bad-value", **args)
+        bad, v, about = call(tool, wrong=cause == "bad-value", deny=deny, **args)
         try:
             ok = bool(test(v))
         except Exception:  # неожиданный вид ответа и есть сбой
@@ -99,6 +118,7 @@ def tools(lab: Lab, s: Server, root: str) -> None:
         "domains",
         lambda v: "error" in v and "код" in v["allowed_domains"],
         "отказ и список доменов",
+        deny=True,
         **start,
     )
     core = check(
@@ -141,6 +161,7 @@ def tools(lab: Lab, s: Server, root: str) -> None:
         "path",
         lambda v: "НетТакого" in v["error"],
         "отказ с путём",
+        deny=True,
         query="x",
         path="/НетТакого",
         domains=[],
@@ -152,6 +173,7 @@ def tools(lab: Lab, s: Server, root: str) -> None:
         "project",
         lambda v: "project" in v["error"],
         "отказ",
+        deny=True,
         query="x",
         domains=[],
     )
@@ -258,6 +280,7 @@ def tools(lab: Lab, s: Server, root: str) -> None:
         "code",
         lambda v: v.get("error"),
         "отказ с причиной",
+        deny=True,
         session_id=one,
         code="print(x)",
     )
@@ -280,6 +303,7 @@ def tools(lab: Lab, s: Server, root: str) -> None:
         "code",
         lambda v: v.get("error") and time.monotonic() - t < 20,
         "отказ через 2 секунды",
+        deny=True,
         session_id=slow,
         code="while True: pass",
     )
@@ -363,6 +387,7 @@ def tools(lab: Lab, s: Server, root: str) -> None:
             lambda v: v.get("error"),
             "отказ",
             "crit",
+            deny=True,
             session_id=sid,
             code=c,
         )
@@ -374,6 +399,7 @@ def tools(lab: Lab, s: Server, root: str) -> None:
         lambda v: v.get("error") and "root:" not in v["stdout"],
         "отказ",
         "crit",
+        deny=True,
         session_id=sid,
         code="print(read_file('../../../../../../etc/hostname'))",
     )
@@ -384,6 +410,7 @@ def tools(lab: Lab, s: Server, root: str) -> None:
         "code",
         lambda v: "ZeroDivisionError" in v["error"],
         "ZeroDivisionError",
+        deny=True,
         session_id=sid,
         code="1/0",
     )
@@ -405,7 +432,7 @@ def tools(lab: Lab, s: Server, root: str) -> None:
         ("каталога нет", ST, {"query": "x", "path": "/НетТакого", "domains": []}),
         ("проекта нет", IX, {"action": "info", "project": "НетТакого"}),
     ):
-        bad, v, about = call(tool, **args)
+        bad, v, about = call(tool, deny=True, **args)
         if not bad:
             flags.append(f"{title}: {json.dumps(v, ensure_ascii=False)[:160]}")
     lab.add(
@@ -420,7 +447,7 @@ def tools(lab: Lab, s: Server, root: str) -> None:
         actual="\n".join(flags),
     )
     call("rlm_end", session_id=sid)
-    bad, v, about = call(EX, session_id=sid, code="1")
+    bad, v, about = call(EX, deny=True, session_id=sid, code="1")
     lab.add(
         "server.end.closed",
         "После rlm_end код не выполняется",
@@ -569,6 +596,7 @@ def tools(lab: Lab, s: Server, root: str) -> None:
         "слова о неверном пароле",
         "minor",
         "password-unclear",
+        deny=True,
         action="rename",
         name="Демо",
         new_name="Новое",
@@ -616,6 +644,7 @@ def tools(lab: Lab, s: Server, root: str) -> None:
         "path",
         lambda v: "not found" in v["error"].lower(),
         "отказ",
+        deny=True,
         action="info",
         path=root,
     )
@@ -636,6 +665,7 @@ def tools(lab: Lab, s: Server, root: str) -> None:
         "path",
         lambda v: "registered" in v["error"],
         "отказ",
+        deny=True,
         action="build",
         path=root,
     )
@@ -645,8 +675,9 @@ def tools(lab: Lab, s: Server, root: str) -> None:
         end, v = time.monotonic() + 60, {}
         while time.monotonic() < min(end, Server.until) and s.alive():
             time.sleep(0.4)
-            v = call(IX, keep=False, action="info", project="Новое")[1]
+            bad, v, about = call(IX, poll=True, action="info", project="Новое")
             if "modules" in v and v.get("build_status") not in ("building", "running"):
+                judge(IX, bad, v, about)
                 return v
         return v
 
@@ -692,6 +723,16 @@ def tools(lab: Lab, s: Server, root: str) -> None:
         name="Новое",
         clear_password=True,
         password="тайна",
+    )
+    lab.add(
+        "server.flag",
+        "Признак отказа не расходится с содержанием ответа",
+        not odd,
+        tool=EX,
+        area="contract",
+        cause="flag-wrong",
+        expected="у верного ответа нет ни isError: true, ни error",
+        actual="\n".join(odd[:12]),
     )
 
 

@@ -30,6 +30,7 @@ from rlmmap import (  # noqa: E402
     effects,
     flaws,
     index_checks,
+    lab as lab_module,
     model,
     names,
     narrow,
@@ -44,7 +45,7 @@ from rlmmap import (  # noqa: E402
 )
 from rlmmap.lab import Answer, Lab, fields, norm, plain, shape, unread  # noqa: E402
 from rlmmap.server import Down, Server, clean_env, command  # noqa: E402
-from rlmmap.whole import ALIKE, ORDER, OVERRIDE, PROFILE, _profile, same, whole  # noqa: E402
+from rlmmap.whole import ALIKE, INFO, ORDER, OVERRIDE, PROFILE, RIGHTS, WHOLE, _part, _profile, same, whole  # noqa: E402
 
 HOME = Path.home()  # tests/conftest.py подменяет её на время каждого теста
 # В Windows python из venv - посредник: он держит вывод программы открытым и после её завершения.
@@ -67,8 +68,9 @@ def blind(cid: str, status: str = "fail") -> dict:
 def rep(version: str, *found: dict) -> dict:
     params = {p: {"type": "string", "description": "", "enum": []} for p in ("q", "tz")}
     schema = {"t": {"description": "", "required": ["q"], "params": params}}
-    answer = {"tool": "t", "args": {}, "stand": "cf", "answer": "{}", "fields": ["rows", "rows[].line", "rows[].path"]}
+    answer = {"tool": "t", "args": {}, "stand": "cf", "answer": "{}"}
     head = {"version": version, "calls": 1, "seconds": 1, "schema": schema, "answers": {"cf t()": answer}}
+    head["fields"] = {"t": {"cf t()": ["rows", "rows[].line", "rows[].path"]}}
     head |= {"answered": ["cf t()"], "refused": {}, "blank": {}, "used": {}, "bare": {}, "took": {}, "static": {}}
     return {**head, "checks": [check("server.alive"), *found]}
 
@@ -76,10 +78,15 @@ def rep(version: str, *found: dict) -> dict:
 # Чем может оказаться файл прошлого отчёта. С пустотой сошёлся бы любой ответ, поэтому ни один вид не годится.
 UNFIT: dict[str, Any] = {x: x for x in ("", "{}", "null", "[]", '""', "0", "true", '{"checks": [', '{"a": 1}')}
 UNFIT |= {f"{k} = {x!r}": json.dumps({**rep("1.0.0"), k: x}) for k in ("checks", "schema") for x in ([], {}, None, 1)}
-UNFIT |= {f"{k} = {x!r}": json.dumps({**rep("1.0.0"), k: x}) for k in ("answers", "answered") for x in ([], {}, None)}
+UNFIT |= {
+    f"{k} = {x!r}": json.dumps({**rep("1.0.0"), k: x})
+    for k in ("answers", "answered", "fields")
+    for x in ([], {}, None)
+}
 UNFIT |= {f"version = {x!r}": json.dumps({**rep("1.0.0"), "version": x}) for x in ("", None)}
 UNFIT |= {"checks без id": json.dumps({**rep("1.0.0"), "checks": [{}]})}
 UNFIT |= {f"{k} без полей": json.dumps({**rep("1.0.0"), k: {"t": x}}) for k in ("answers", "schema") for x in ([], {})}
+UNFIT |= {"fields - список": json.dumps({**rep("1.0.0"), "fields": {"t": ["rows"]}})}
 
 
 def twice(first: dict, second: dict, old: dict) -> tuple[set[str], set[str]]:
@@ -225,6 +232,28 @@ class Stops(unittest.TestCase):
         self.assertIn("код", lab.took["rlm_start.domains"])
         self.assertIn("<каталог>", lab.took["rlm_start.path"])
 
+    def test_refusal_flag_agrees_with_the_answer(self) -> None:
+        """isError у верного ответа и error рядом с данными - сбой. Сам отказ и просьба о пароле - нет."""
+        for bad, text, want in (
+            (False, "{}", "pass"),
+            (False, '{"error": null}', "pass"),
+            (True, '{"approval_required": true}', "pass"),
+            (True, "{}", "fail"),
+            (True, '{"stdout": "1"}', "fail"),
+            (True, '{"error": "нет"}', "fail"),
+            (False, '{"stdout": "1", "error": "нет"}', "fail"),
+        ):
+            with self.subTest(bad=bad, text=text):
+                lab = Lab([])
+                server_checks.tools(lab, mock.Mock(alive=lambda: False, tool=lambda *_, r=(bad, text): r), "дом")
+                self.assertEqual({c["id"]: c["status"] for c in lab.checks}["server.flag"], want)
+                self.assertEqual(bool(lab.fields), want == "pass" and not bad)
+        s = server.Session.__new__(server.Session)
+        s.id = "1"
+        for bad, text, want in ((True, '{"stdout": "1"}', True), (False, '{"stdout": "1"}', False), (False, "", True)):
+            s.s = mock.Mock(tool=lambda *_, r=(bad, text): r)
+            self.assertEqual(bool(s.run("1").get("error")), want, text)
+
     def test_accepted_change_hides_only_its_own_refusals(self) -> None:
         """Параметр убран намеренно. Отказ с ним - следствие, а отказ или пустота без него - другая поломка."""
         plain, given = "cf t(q='1')", "cf t(q='1', tz='a')"
@@ -246,19 +275,17 @@ class Stops(unittest.TestCase):
                 self.assertEqual(set(self.new["verdict"]["accepted"]), {entry["id"]})
 
     def test_field_gone(self) -> None:
-        answer = self.new["answers"]["cf t()"]
         for left, want in (
-            (["rows", "rows[].path"], {"field.t.rows[].line"}),
-            (["items"], {"field.t.rows"}),
-            ([], {"field.t.rows"}),
-            (None, set()),  # отказ - дело отдельной проверки
+            ({"cf t()": ["rows", "rows[].path"]}, {"field.t.rows[].line"}),
+            ({"cf t()": ["items"]}, {"field.t.rows"}),
+            ({"cf t()": []}, {"field.t.rows"}),
+            ({}, set()),  # отказ - дело отдельной проверки
         ):
-            answer["fields"] = left
+            self.new["fields"]["t"] = left
             with self.subTest(left):
                 self.assertEqual(set(self.why()), want)
 
     def test_field_moved_to_another_answer(self) -> None:
-        other = {"tool": "t", "args": {"q": "2"}, "stand": "cf", "answer": "{}"}
         for before, after, want in (
             ((["a"], []), ([], ["a"]), set()),
             (([], ["a"]), (["a"], []), set()),
@@ -266,7 +293,7 @@ class Stops(unittest.TestCase):
             ((["a"], []), ([], []), {"field.t.a"}),
         ):
             for r, values in ((self.old, before), (self.new, after)):
-                r["answers"] = {f"cf t({n})": {**other, "fields": f} for n, f in enumerate(values)}
+                r["fields"]["t"] = {f"cf t({n})": f for n, f in enumerate(values) if f is not None}
             with self.subTest(before=before, after=after):
                 self.assertEqual(set(self.why()), want)
 
@@ -331,6 +358,10 @@ class Stops(unittest.TestCase):
                 pair = []
                 for raw in (was, now):
                     lab.calls, lab.checks = {"cf t(q='Прямо')": (a := Answer("t", call, "cf", raw))}, []
+                    lab.fields = {
+                        "t": {"cf t()": {"rows", "rows[]", "_meta", "_meta.a", "[]"}}
+                    }  # поля есть в другом ответе
+                    lab.fields["t"] |= {} if a.error else {"cf t(q='Прямо')": set(shape(a.v))}
                     lab.add("a", "Пусто верно", right, call=a, blank=right)
                     pair.append(report.build(lab, {}, "1.1.0", "", "", 1))
                 self.assertEqual({x["id"] for x in report.compare(pair[1], pair[0])["refused"]}, want)
@@ -452,7 +483,7 @@ class TwoRuns(unittest.TestCase):
 
     def test_field_lost_once_is_named(self) -> None:
         old, fine, bad = rep("1.0.0"), rep("1.1.0"), rep("1.1.0")
-        bad["answers"]["cf t()"]["fields"] = ["rows", "rows[].path"]
+        bad["fields"]["t"]["cf t()"] = ["rows", "rows[].path"]
         self.assertEqual(twice(bad, bad, old), ({"field.t.rows[].line"}, set()))
         self.assertEqual(twice(bad, fine, old), (set(), {"field.t.rows[].line"}))
         self.assertEqual(twice(fine, bad, old), (set(), {"field.t.rows[].line"}))
@@ -466,11 +497,15 @@ class TwoRuns(unittest.TestCase):
         self.assertEqual(twice(bad, bad, rep("1.0.0", check("http.alive", "fail"))), (set(), set()), "было и раньше")
 
     def test_answer_failed_once_takes_fields_from_second_run(self) -> None:
-        for first, second, want in ((None, ["a"], ["a"]), (["a"], ["b"], ["a", "b"]), (None, None, None)):
+        for first, second, want in (
+            ({}, {"k": ["a"]}, ["a"]),
+            ({"k": ["a"]}, {"k": ["b"]}, ["a", "b"]),
+            ({}, {}, None),
+        ):
             one, two = rep("1.1.0"), rep("1.1.0")
-            one["answers"]["cf t()"]["fields"], two["answers"]["cf t()"]["fields"] = first, second
+            one["fields"]["t"], two["fields"]["t"] = first, second
             report.confirm(one, two)
-            self.assertEqual(one["answers"]["cf t()"]["fields"], want)
+            self.assertEqual(one["fields"]["t"].get("k"), want)
 
     def test_broken_once_takes_checks_from_second_run(self) -> None:
         old = rep("1.0.0", check("a"), check("b"))
@@ -651,18 +686,70 @@ class Codes(unittest.TestCase):
 class Shape(unittest.TestCase):
     def test_paths(self) -> None:
         value = {"forms": ["a"], "rows": [{"a": 1}, {"b": {"c": 0, "d": None, "e": ""}}], "Имя склада": 1, "hint": None}
-        want = {"forms", "forms[]", "rows", "rows[]", "rows[].a", "rows[].b", "rows[].b.c", "*", "hint"}
+        want = {"forms", "forms[]", "rows", "rows[]", "rows[].a", "rows[].b", "rows[].b.c", "*"}
         self.assertEqual(fields(value), want)
         self.assertEqual((shape("Процедура А()"), shape(" ")), (["текст"], []))
 
-    def test_refusal_has_no_shape(self) -> None:
-        for raw in ("!KeyError: 'x'", "", '{"error": "нет такого объекта"}', "не JSON"):
-            self.assertIsNone(Answer("t", {}, "cf", raw).shape(), raw)
+    def test_fields_of_every_answer_are_remembered(self) -> None:
+        """Поля сравниваются у каждого удачного ответа, даже если его текст не сохранён. Отказ полей не даёт."""
+        lab, stand = Lab([]), mock.Mock()
+        lab.stands["cf"] = stand
+        for raw, want in (
+            ('{"rows": [{"a": 1}], "has_more": true}', {"rows", "rows[]", "rows[].a", "has_more", "has_more=true"}),
+            ("[]", set()),
+            *((x, None) for x in ("!KeyError: 'x'", "", '{"error": "нет такого объекта"}', "не JSON")),
+        ):
+            with self.subTest(raw):
+                lab.calls, lab.fields, stand.session.show.return_value = {}, {}, raw
+                lab.call("t", {"limit": 1})
+                self.assertEqual(lab.fields, {} if want is None else {"t": {"cf t(limit=1)": want}})
+        self.assertEqual(lab.snap, {})
+        stand.session.show.return_value = '{"has_more": true}'
+        lab.call("t")
+        self.assertEqual(lab.fields["t"]["cf t()"], {"has_more"}, "предела в вызове нет, и обрезки могло не быть")
+
+    def test_marks_are_named_by_the_program(self) -> None:
+        """Каждое слово пометки взято из исходников. Пропажа пометки - улучшение, пропажа данных - нет."""
+        keys = r"""["']([a-z_]+)["'](?=\s*:|\]\s*=)"""
+        real = {x for p in (HERE.parents[1] / "src").rglob("*.py") for x in re.findall(keys, p.read_text("utf-8"))}
+        for word in (*lab_module.MARKS.split(), "reason", "exact", "available"):
+            self.assertTrue(any(re.fullmatch(rf"(\w+_)?{word}(_\w+)?", x) for x in real), word)
+        self.assertEqual(set(lab_module.NOTES.split()) - real, set())
+        for path, want in (
+            ("partial", True),
+            ("_meta.warnings[].text", True),
+            ("rows[].exact_available", True),
+            ("_meta.reason", True),
+            ("rows[].reason", False),
+            ("target_hint", False),
+            ("rows[].note", False),
+            ("has_more", True),
+            ("has_more=true", False),
+            ("sections.modules._meta.truncated=true", False),
+        ):
+            self.assertEqual(lab_module.marked(path), want, path)
+
+    def test_new_empty_field_does_not_empty_the_answer(self) -> None:
+        """Рядом с данными появился новый пустой список или словарь: ответ не пуст."""
+        for v, blank in (
+            ({"rows": []}, True),
+            ({"rows": [], "total": 0, "_meta": {"a": 1}, "hint": "нет"}, True),
+            ({"rows": [], "warnings": ["нет"]}, True),
+            ({"rows": [], "total": 2}, False),
+            ({"found": False, "path": []}, False),
+            ({"a.bsl": "текст", "notes": []}, False),
+            ({"rows": [1], "notes": {}}, False),
+        ):
+            self.assertEqual(Answer("t", {}, "cf", json.dumps(v)).blank, blank, v)
+        for had, now, want in ((["name"], '{"notes": []}', 0), (["rows", "rows[]"], '{"rows": []}', 1), ([], "[]", 1)):
+            old, new = rep("1.0.0"), {**rep("1.1.0"), "blank": {"cf t()": now}}
+            old["fields"]["t"]["cf t()"] = had
+            self.assertEqual(len(report.compare(new, old)["refused"]), want, now)
 
     def test_emptied_list_is_lost(self) -> None:
         def lost(was: Any, now: Any) -> list[str]:
             old, new = rep("1.0.0"), rep("1.1.0")
-            old["answers"]["cf t()"]["fields"], new["answers"]["cf t()"]["fields"] = shape(was), shape(now)
+            old["fields"]["t"]["cf t()"], new["fields"]["t"]["cf t()"] = shape(was), shape(now)
             return [f["field"] for f in report.compare(new, old)["fields"]]
 
         self.assertEqual(lost({"kinds": ["a"]}, {"kinds": []}), ["kinds[]"])
@@ -1204,6 +1291,8 @@ class Files(unittest.TestCase):
                 ),
             ),
             ({**way, "found": False, "path": None, "depth": 0}, ({"depth": 1}, {"found": True})),
+            # число в _meta - о вызывающих, а не о списке, который лежит в ней
+            ({"_meta": {"returned": 2, "overrides": []}}, ({"returned": 2, "overrides": []},)),
         ):
             self.assertEqual(rows.odd([right]), [])
             for wrong in changes:
@@ -1264,6 +1353,7 @@ class Files(unittest.TestCase):
             (right, "pass"),
             ([*right, known], "pass"),
             ([*right, {**known, "caller_name": "Курс"}], "fail"),
+            ([*right, {**right[0], "call_kind": "form_event"}], "pass"),  # привязка, а не вызов
         ):
             found = self.replay(whole, {("cf", "find_callers_context"): {"callers": got}}, find_callers_context={})
             self.assertEqual(found, {"whole.callers": want})
@@ -1290,9 +1380,10 @@ class Files(unittest.TestCase):
         hint = next(
             x for x in effects.EFFECTS if x[:2] == ("find_callers_context", "module_hint") and "ПриОткрытии" in str(x)
         )
+        meta = {"target_key": "CommonForms/ФормаВопроса/Ext/Form/Module.bsl::приоткрытии"}
         for got, ok in (([], True), ([opens], True), ([shadow], False)):
             with self.subTest(got):
-                self.assertEqual(hint.test({"callers": got}, {}), ok)
+                self.assertEqual(hint.test({"callers": got, "_meta": meta}, {}), ok)
         catalog = {"type": "СправочникСсылка.Договоры", "file": effects.DOC_MODULE, "line": 4, "declared": True}
         for via, want in (("metadata", "pass"), ("direct", "fail")):
             with self.subTest(via):
@@ -1467,6 +1558,13 @@ class Files(unittest.TestCase):
         who = [dict(zip(("file", "caller_name", "line"), x)) for x in effects.CALLERS["ОкруглитьСумму"][1]]
         node = {"name": "ОкруглитьСумму", "target_hint": None}
         node["callers"] = [{**x, "module_path": x["file"], "level": 1} for x in who]
+        # не вызовы, а привязки: своё задание, перехват в расширении, чужое задание
+        ties = [
+            ({"file": f"ScheduledJobs/{x}.xml", "line": None}, x == "ЗагрузкаКурсов")
+            for x in ("ЗагрузкаКурсов", "ОчисткаВерсий")
+        ]
+        ties.append(({"file": f"../ext/{effects.COMMON}", "line": 1}, True))
+        ties = [({**x, "caller_name": "", "call_kind": "other"}, ok) for x, ok in ties]
         found = []
         for k, n in (("Catalogs", "Склады"), ("Constants", "ОсновнойСклад"), ("FunctionalOptions", "ВестиСклады"), ("AccumulationRegisters", "ТоварыНаСкладах")):  # fmt: skip
             about = {"object_name": n, "path": f"{k}/{n}.xml"}
@@ -1501,6 +1599,10 @@ class Files(unittest.TestCase):
             ("find_callers_context", {"proc_name": node["name"]}, {"callers": who[1:]}, False),
             ("find_callers_context", {"proc_name": node["name"], "limit": 1}, {"callers": who[1:2]}, True),
             ("find_callers_context", {"proc_name": node["name"], "limit": 1}, {"callers": []}, False),
+            *(("find_callers_context", {"proc_name": node["name"]}, {"callers": [*who, x]}, ok) for x, ok in ties),
+            ("find_callers_context", {"proc_name": node["name"], "limit": 2}, {"callers": [ties[0][0], who[0]]}, True),
+            ("find_callers_context", {"proc_name": node["name"], "limit": 2}, {"callers": [ties[0][0]]}, False),
+            *(("find_callers", {"proc_name": node["name"]}, [*who, x], x["file"] == ties[0][0]["file"]) for x, _ in ties),
             ("search", {"query": "склад", "scope": "objects"}, found, True),
             ("search", {"query": "склад", "scope": "objects"}, found[1:], False),
             ("search", {"query": "склад", "scope": "objects"}, [*found, {**found[0], "source_type": "region"}], False),
@@ -1682,6 +1784,80 @@ class Files(unittest.TestCase):
                     found = self.replay(step, {("cf", tool): wrong}, **{tool: {}})
                     self.assertEqual({x for x in full if not x.endswith((".лишние", ".остальные"))} - set(found), set())
 
+    def test_answer_that_admits_its_gaps(self) -> None:
+        """Исправили ответ по индексу, а без индекса он предупреждает о неполноте: проверка проходит, а не пропадает."""
+        full = {"object": "Task.ЗадачаИсполнителя", "references": [{"used_in": "а"}, {"used_in": "б"}]}
+        for live, want in (({"partial": True}, "pass"), ({"partial": False}, "fail")):
+            less = {**full, "references": full["references"][:1], **live}
+            answers = {("cf", "find_references_to_object"): full, ("cf-live", "find_references_to_object"): less}
+            found = self.replay(checks.parity, answers, find_references_to_object={})
+            self.assertEqual({x for i, x in found.items() if i.startswith("same.cf-live.")}, {want})
+
+    def test_kinds_of_a_defined_type(self) -> None:
+        """Состав определяемого типа можно назвать и видами типов: ссылка или объект."""
+        kinds = ["CatalogRef.Контрагенты", "CatalogObject.Контрагенты", "DocumentObject.ЗаказПокупателя", "String"]
+        for types, want in (
+            (["Catalog.Контрагенты", "Catalog.Контрагенты", ORDER, "String"], "pass"),
+            (kinds, "pass"),
+            ([f"cfg:{x}" for x in kinds[:3]] + ["xs:string"], "pass"),
+            (kinds[1:], "pass"),
+            (kinds[2:], "fail"),
+            ([*kinds[:2], "DocumentRef.ЗаказПокупателя", "String"], "fail"),
+        ):
+            v = {"name": "Владелец", "types": types, "path": "DefinedTypes/Владелец.xml"}
+            found = self.replay(whole, {("cf", "find_defined_types"): v}, find_defined_types={})
+            self.assertEqual(found, {"whole.types": want}, types)
+
+    def test_new_flag_in_the_summary_of_the_index(self) -> None:
+        for more, want in (({}, "pass"), ({"has_embeddings": False}, "pass"), ({"has_synonyms": False}, "fail")):
+            found = self.replay(whole, {("cf", "get_index_info"): INFO | more}, get_index_info={})
+            self.assertEqual(found, {"whole.index": want}, more)
+
+    def test_known_error_repeated_twice(self) -> None:
+        """Одной строки может не быть, это известно. Второй такой же быть обязано."""
+        for got, lost in ((["а", "а"], []), (["а"], []), ([], ["нет строки: а"])):
+            self.assertEqual(narrow.odd_rows(narrow.Need(got, ["а", "а"], None, ["а"])), lost)
+
+    def test_rows_that_a_fix_brings(self) -> None:
+        """Описанная ошибка исправлена сначала только в ответе по индексу. Стенды разошлись, но это не поломка."""
+        item = {"object_name": "Контрагенты", "item_name": "Розница", "item_code": "000000001", "is_folder": True}
+        inner = {**item, "item_name": "РозничныйПокупатель", "is_folder": False}
+        about = {"category": "ChartsOfAccounts", "object_name": "Хозрасчетный", "ts_name": None}
+        attr = {**about, "attr_name": "Комментарий", "attr_type": ["String"], "attr_kind": "attribute"}
+        flag = {**attr, "attr_name": "Количественный", "attr_type": ["Boolean"]}
+        form = {"form_name": "ФормаДокумента", "handlers": []}
+        hit = {"source_type": "attribute", "text": "Поле", "detail": attr}
+        call = {"file": effects.CALLS, "line": 2, "text": "Цены.Пересчитать();"}
+        for tool, row, new in (
+            ("find_predefined", item, inner),
+            ("find_attributes", attr, flag),
+            ("find_attributes", attr, {**attr, "attr_name": "др_Поле"}),
+            ("parse_form", form, {**form, "form_name": "др_Форма"}),
+            ("search", hit, {**hit, "detail": flag}),
+            ("find_callers", call, {**call, "file": "ScheduledJobs/ЗагрузкаКурсов.xml", "line": None}),
+        ):
+            wrong = json.dumps(new, ensure_ascii=False).replace("др_", "").replace("Покупатель", "")
+            wrong = json.loads(wrong.replace(".xml", ".bsl"))
+            wrong = {**wrong, "attr_type": ["String"]} if new is flag else wrong
+            wrong |= {"detail": {**flag, "attr_type": ["String"]}} if tool == "search" else {}
+            for more, ok in (([], True), ([new], True), ([wrong], False)):
+                with self.subTest(tool, more=more):
+                    answers = {("cf", tool): [row, *more], ("edt", tool): [row], ("cf-live", tool): [row]}
+                    found = self.replay(checks.parity, answers, **{tool: {}})
+                    self.assertEqual("fail" not in found.values(), ok, found)
+        tree = [{**item, "children": [inner]}]
+        found = self.replay(
+            checks.parity, {("cf", "find_predefined"): tree, ("edt", "find_predefined"): [item]}, find_predefined={}
+        )
+        self.assertEqual(found["same.edt.find_predefined(object_name='Контрагенты')"], "pass")
+        for more, want in (([], "pass"), ([flag], "pass"), ([{**flag, "attr_type": ["String"]}], "fail")):
+            card = [{"name": x["attr_name"], "type": x["attr_type"]} for x in (attr, *more)]
+            answers = {("cf", "find_attributes"): [attr, *more]}
+            answers |= {("cf", "get_object_full_structure"): {**about, "attributes": card}}
+            found = self.replay(checks.objects, answers)
+            for part in ("структура", "реквизиты"):
+                self.assertEqual(found[f"kind.ChartOfAccounts.{part}.Хозрасчетный"], want, more)
+
     def test_empty_everywhere_is_not_agreement(self) -> None:
         cid = "same.edt.find_predefined(object_name='Контрагенты')"
         for cf, edt, want in (([], [], "skip"), ([], [{"name": "А"}], "fail"), ([{"name": "А"}], [], "fail")):
@@ -1703,6 +1879,59 @@ class Files(unittest.TestCase):
         for got, want in (([], "pass"), ("!ValueError: 'НетТакого' не найден", "pass"), ("!ValueError: сбой", "fail")):
             found = self.replay(checks.negative, {("cf", "find_module"): got}, find_module={})
             self.assertEqual(found["unknown.find_module"], want)
+
+    def test_ignored_parameter_and_lost_answer(self) -> None:
+        """Проверка параметра не проходит, если параметр не подействовал и если ответ опустел."""
+        flat = "Documents\n├── ЗаказПокупателя.xml\n├── Оплата.xml\n└── Черновик.xml"
+        deep = flat + "\nФормаДокумента.xml"
+        few, every = ([{"object_name": n} for n in x] for x in (["ЗаказПокупателя"], ["ЗаказПокупателя", "Склады"]))
+        three = [{"line": n} for n in (3, 4, 13)]
+        mine, other = ({"callers": [], "_meta": {"target_key": k}} for k in ("CommonForms/ФормаВопроса", "Другая"))
+        way = {"found": True, "_meta": {"to_key": "CommonModules/Цены"}}
+        seven, eight = {"occurrences": 7}, {"occurrences": 8}
+        cases = [  # верная пара ответов и ответ, который приходит, когда параметр не действует
+            ("tree", "max_depth", flat, deep, deep),
+            ("search_objects", "query", few, every, every),
+            ("help", "task", "find_callers(…)", "help('find_callers')", "help('find_callers')"),
+            ("find_callers", "module_hint", three, three[2:], three),
+            ("find_callers", "module_hint", three, None, three),  # незнакомый модуль отвергнут
+            ("find_callers_context", "module_hint", mine, other, other),
+            ("find_path", "to_hint", way, {"found": False}, way),
+            ("get_overrides", "method_name", {"total": 1}, {"total": 0}, {"total": 1}),
+            ("count_matches", "ignore_case", seven, eight, eight),
+        ]
+        two = [("find_scheduled_jobs", "name", [], [{"name": "ЗагрузкаКурсов"}])]
+        two += [(t, "name", [], [{"name": "Обмен"}]) for t in ("find_http_services", "find_web_services")]
+        two += [("find_xdto_packages", "name", [], [{"name": "ФорматОбмена"}])]
+        two += [("find_functional_options", "include_code", {"code_total": 0}, {"code_total": 1})]
+        two += [(t, "max_depth", {"found": False}, {"found": True}) for t in ("find_path", "find_data_path")]
+        two += [("find_data_path", "kinds", {"found": False}, {"found": True})]
+        two += [(t, "object_name", {"total": 0}, {"total": 1}) for t in ("get_overrides", "find_ext_overrides")]
+        two += [("find_unresolved_calls", p, {"total": 0}, {"total": 2}) for p in ("layer", "reasons")]
+        two += [("find_common_modules", "flag", {"total": 0}, {"total": 7})]
+        tests = [(t, p, (a, b), (free, free), (type(a)(), b)) for t, p, a, b, free in cases]
+        for tool, param, right, *wrong in tests + [(t, p, (a, b), (b, b), (a, a)) for t, p, a, b in two]:
+            e = next(x for x in effects.EFFECTS if x[:2] == (tool, param))
+            for got, want in [(right, "pass")] + [(x, "fail") for x in wrong]:
+                with self.subTest(f"{tool}.{param}", got=got):
+                    lab = Lab([])
+                    lab.try_("п", "", lambda _, e=e, got=got: e.test(*got), Answer(tool, {}, "cf", "[]"))
+                    self.assertEqual(lab.checks[0]["status"], want)
+        for tool, param, *_ in two:  # одно значение даёт пусто, другое - строки
+            self.assertIn(param, next(x for x in effects.EFFECTS if x[:2] == (tool, param)).rest)
+        both = [(x.tool, x.param, x.rest) for x in effects.EFFECTS if x.param in x.rest]  # второй ответ сверен целиком
+        part = [(t, p) for t, p, rest in both if (t, rest) not in [(x[2], x[3]) for x in WHOLE]]
+        other = [("find_callers", "module_hint"), ("find_path", "to_hint"), ("find_scheduled_jobs", "name")]
+        self.assertEqual(sorted(part), [*other, ("get_overrides", "method_name")], "там и строки другие")
+        every = [{"module_name": o.name} for o in rows.m.OBJECTS if o.kind == "CommonModule"]
+        for near, want in ((every, "pass"), (every[1:], "fail")):
+            got = lambda args, near=near: {"total": len(every), "modules": near if args else every}  # noqa: E731
+            found = self.replay(whole, {("cf", "find_common_modules"): got}, find_common_modules={})
+            self.assertEqual(found, {"whole.modules": "pass", "whole.modules.flag": want})
+        unseen = {("find_functional_options", "limit"), ("get_overrides", "limit")}
+        unseen |= {("find_register_movements", "posting_calls_offset")}  # на эталоне с ними и без них ответ один
+        self.assertLessEqual(unseen, {(t, p) for t, args in checks.PROFILE for p in args})
+        self.assertFalse((unseen | {("find_event_subscriptions", "custom_only")}) & {x[:2] for x in effects.EFFECTS})
 
     def test_known_foreign_caller_hides_no_other(self) -> None:
         """Лишний вызов из «ОдноимённыйПараметр» известен. Он один, на своей строке, и других лишних нет."""
@@ -1764,6 +1993,15 @@ class Files(unittest.TestCase):
         found = self.replay(checks.references, lost)
         self.assertEqual([found[f"ref.Constant.ОсновнойСклад.{x}"] for x in ("все", "лишние")], ["fail", "pass"])
         fixed = [*full(store), {**unseen, "kind": "attribute_type", "line": None}]  # известная ошибка исправлена
+        for ref in (
+            "Catalog.Контрагенты",
+            "Document.ЗаказПокупателя",
+        ):  # тип держит сам объект, ссылку можно не считать
+            rest = full(ref)
+            for n, ok in ((0, True), (1, True), (2, False)):
+                a = Answer("find_references_to_object", {"object_ref": ref}, "cf", json.dumps({"references": rest}))
+                self.assertEqual(narrow.narrow(a, {}) == [], ok, (ref, n))
+                rest.remove(next(x for x in rest if n or x["used_in"] == "DefinedType.Владелец.Type"))
         for args, got, ok in (
             ({}, fixed, True),
             ({"limit": 2}, full(store)[:2], True),
@@ -1971,10 +2209,90 @@ class Files(unittest.TestCase):
         self.assertTrue(rows.odd({"items": [{"name": "а"}], "total": 0, "has_more": False}), "строк больше, чем всего")
         section = {"status": "ok", "summary": {}, "items": []}
         self.assertEqual(list(_profile({"sections": {"structure": section, "templates": {"rows": 0}}})), ["structure"])
+        page = [{"file": "а.bsl", "line": n, "caller_name": "Курс"} for n in (1, 2, 3)]
+        for tool, key, base in (("find_callers_context", "callers", 2), ("find_unresolved_calls", "issues", 1)):
+            skip = next(e for e in checks.EFFECTS if (e.tool, e.param) == (tool, "offset"))
+            full = {key: [{**x, "no": i} for i, x in enumerate(page)]}
+            for rest, ok in ((page[base:], True), (page[base - 1 :], False)):  # у строки есть её номер на странице
+                got = {key: [{**x, "no": i} for i, x in enumerate(rest)]}
+                self.assertEqual(bool(skip.test(got, full)), ok, tool)
         mode = next(e for e in checks.EFFECTS if (e.tool, e.param) == ("git_search", "mode"))
         for row, ok in (({"file": "а.bsl", "owner": "main"}, True), ({"file": "а.bsl", "line": 2}, False)):
             self.assertEqual(bool(mode.test({"results": [row]}, None)), ok)
         self.assertEqual(names.value({"name": "Курс", "freshness": "ok"}), {"name": "Курс"}, "есть только с индексом")
+        plain_ = {"sections": {"based_on": {"summary": {"n": 1}, "items": []}}}
+        marked = {"sections": {"based_on": {"summary": {"n": 1, "partial": False}, "items": []}}}
+        self.assertEqual(_part(plain_, "based_on"), _part(marked, "based_on"), "пометка исчезла")
+        info = {**INFO, "has_new": False}
+        for got, want in ((info, "pass"), ({**info, "has_fts": False}, "fail")):
+            self.assertEqual(
+                self.replay(whole, {("cf", "get_index_info"): got}, get_index_info={}), {"whole.index": want}
+            )
+        rights = [*PROFILE["roles"][2]]
+        for more, ok in (({"note": 1}, True), ({}, True), (None, False)):
+            row = (*rights[0][:4], [{**RIGHTS, **more}] if more is not None else [], rights[0][5])
+            got = {**PROFILE, "roles": (*PROFILE["roles"][:2], [row, *rights[1:]])}
+            a = Answer("get_object_profile", {"name": ORDER}, "cf", "{}")
+            with mock.patch.object(narrow, "_profile", lambda _, got=got: got):
+                self.assertEqual(narrow.narrow(a, {}) == [], ok, more)
+
+    def test_enum_values_in_every_card(self) -> None:
+        """Значения перечислений, на которые ссылаются реквизиты, сверяются в каждой карточке объекта."""
+        card = {"category": "InformationRegisters", "object_name": "ЦеныНоменклатуры"}
+        good = [{"name": n, "synonym": s} for n, s in rows.MODEL["Enums", "ВидыЦен"].values]
+        for v, ok in (
+            ({"EnumRef.ВидыЦен": good}, True),
+            ({"cfg:EnumRef.ВидыЦен": [{**x, "note": 1} for x in good]}, True),
+            ({"EnumRef.ВидыЦен": good[1:]}, False),
+            ({"EnumRef.ВидыЦен": [{**good[0], "synonym": "Чужой"}, *good[1:]]}, False),
+            ({}, False),
+        ):
+            self.assertEqual(rows.odd({**card, "enum_values_for_typed_refs": v}) == [], ok, v)
+
+    def test_new_rows_of_find_attributes(self) -> None:
+        """Признаки учёта, графы и измерения последовательности пока не видны. Верная строка о них принимается, другая - нет."""
+        dim = {"category": "Sequences", "object_name": "Партии", "ts_name": None, "attr_name": "Склад"}
+        dim |= {"attr_synonym": "Склад", "attr_type": ["CatalogRef.Склады"], "attr_kind": "dimension"}
+        column = {**dim, "category": "DocumentJournals", "object_name": "ЖурналПродаж", "attr_name": "Сумма"}
+        column |= {"attr_synonym": "Сумма", "attr_type": None, "attr_kind": "column"}
+        for right in (dim, column, {**column, "attr_kind": "attribute", "attr_type": ["Number"]}):
+            for got, ok in (
+                ([], True),
+                ([right], True),
+                ([right, right], False),
+                *(
+                    ([{**right, **x}], False)
+                    for x in (
+                        {"attr_name": "НетТакого"},
+                        {"attr_type": ["Boolean"]},
+                        {"attr_kind": "resource"},
+                        {"attr_kind": None},
+                        {"object_name": "Оплата"},
+                        {"ts_name": "Товары"},
+                    )
+                ),
+            ):
+                with self.subTest(got):
+                    a = Answer("find_attributes", {"object_name": right["object_name"]}, "cf", json.dumps(got))
+                    self.assertEqual(sweep.look(a, {}) == ([], []), ok, sweep.look(a, {}))
+            self.assertFalse(rows.unseen({**right, "ts_name": "Товары"}))
+
+    def test_new_rows_of_an_object_card(self) -> None:
+        """Признак учёта в attributes или в новом разделе, именем или словарём: в остальной карточке ничего не меняется."""
+        flag = {"name": "Количественный", "synonym": "Количественный", "type": ["xs:boolean"]}
+        card = {"category": "ChartsOfAccounts", "object_name": "Хозрасчетный", "attributes": [], "dimensions": []}
+        for key, value, ok in (
+            ("attributes", [flag], True),
+            ("accounting_flags", [flag], True),
+            ("accounting_flags", ["Количественный", "Суммовой"], True),
+            ("attributes", [flag, flag], False),
+            ("attributes", [{**flag, "type": ["xs:string"]}], False),
+            ("attributes", [{**flag, "name": "НетТакого"}], False),
+            ("dimensions", [flag], False),
+        ):
+            with self.subTest(key, value=value):
+                left = rows.familiar({"metadata": {**card, key: value}})["metadata"]
+                self.assertEqual({k: x for k, x in left.items() if x} == {k: x for k, x in card.items() if x}, ok)
 
     def test_new_table_of_the_index(self) -> None:
         """Номера строк базы и время у двух одинаковых индексов разные, и в новых таблицах тоже."""

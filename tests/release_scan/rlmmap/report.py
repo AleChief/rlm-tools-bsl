@@ -12,7 +12,7 @@ from typing import Any
 
 from . import model
 from .causes import cause
-from .lab import AREAS, Lab
+from .lab import AREAS, Lab, marked
 from .release import Unavailable
 from .stands import STANDS
 from .units import GROUPS, SOURCES
@@ -50,7 +50,7 @@ def unfit(rep: Any) -> str:
     if not isinstance(rep, dict):
         return "это не отчёт сканера"
     parts = {"checks": list, "answers": dict, "schema": dict, "answered": list, "refused": dict, "used": dict}
-    parts |= {"bare": dict, "static": dict, "version": str, "blank": dict, "took": dict}
+    parts |= {"bare": dict, "static": dict, "version": str, "blank": dict, "took": dict, "fields": dict}
     if bad := [k for k, kind in parts.items() if not isinstance(rep.get(k), kind)]:
         return f"нет или не того вида {', '.join(bad)}"
     try:
@@ -58,7 +58,7 @@ def unfit(rep: Any) -> str:
     except (AttributeError, KeyError, TypeError) as exc:
         return f"записи не того вида, {type(exc).__name__}: {exc}"
     started = not any(c["id"] == "server.start" and c["status"] == "fail" for c in rep["checks"])
-    need = ["version", "checks", *(["answers", "schema", "answered"] if started else [])]
+    need = ["version", "checks", *(["answers", "schema", "answered", "fields"] if started else [])]
     return f"пусто {', '.join(bad)}" if (bad := [k for k in need if not rep[k]]) else ""
 
 
@@ -135,6 +135,7 @@ def build(
         "took": {k: sorted(x) for k, x in sorted(lab.took.items())},
         "checks": sorted(lab.checks, key=lambda c: c["id"]),
         "answers": lab.snap,
+        "fields": {t: {k: sorted(f) for k, f in sorted(x.items())} for t, x in sorted(lab.fields.items())},
         "answered": sorted(k for k, a in lab.calls.items() if not a.error and a.v not in ([], {}, "", None)),
         "refused": refused,
         "blank": {k: a.raw[:40] for k, a in sorted(lab.calls.items()) if a.blank and k not in empty},
@@ -257,9 +258,9 @@ def confirm(rep: dict[str, Any], again: dict[str, Any], base: dict[str, Any] | N
     for k in ("used", "bare", "took"):
         x, y = rep.get(k, {}), again.get(k, {})
         rep[k] = {t: sorted({*x.get(t, ()), *y.get(t, ())}) for t in sorted({*x, *y})}
-    for key, a in rep["answers"].items():
-        both = [f for f in (a.get("fields"), again["answers"].get(key, {}).get("fields")) if f is not None]
-        a["fields"] = sorted(set().union(*both)) if both else None
+    for t, calls in again["fields"].items():
+        here = rep["fields"].setdefault(t, {})
+        here.update({k: sorted({*f, *here.get(k, ())}) for k, f in calls.items()})
     if base:
         left = gone(rep, base)
         rep["unstable"] = [{"id": i, "what": x} for i, x in sorted({**was[1], **was[0]}.items()) if i not in left]
@@ -297,17 +298,18 @@ def crashed(rep: dict[str, Any], again: dict[str, Any]) -> None:
     rep["checks"] = sorted([c for c in rep["checks"] if c["id"] not in bad] + list(bad.values()), key=lambda c: c["id"])
 
 
+def tool_of(key: str) -> str:
+    """Помощник из записи вызова: «cf find_path(…)»."""
+    return key.split(" ")[1].partition("(")[0]
+
+
 def lost_fields(old: dict[str, Any], new: dict[str, Any]) -> list[dict[str, str]]:
-    """Поля, которых больше нет ни в одном ответе инструмента или которые везде опустели. Прежние берутся из вызовов, удачных в обеих версиях."""
-    have: dict[str, tuple[set[str], set[str]]] = {}
-    for key, a in new["answers"].items():
-        if a.get("fields") is not None:  # None - ответа не было или он с ошибкой, [] - удачный ответ без полей
-            was, now = have.setdefault(a["tool"], (set(), set()))
-            was.update(old["answers"].get(key, {}).get("fields") or ())
-            now.update(a["fields"])
+    """Поля, которых больше нет ни в одном ответе инструмента или которые везде опустели. Прежние берутся из вызовов, удачных
+    в обеих версиях. Пометки не в счёт: если пропала пометка о неполноте, ответ стал полнее."""
     out = []
-    for tool, (was, now) in sorted(have.items()):
-        lost = was - now
+    for tool, calls in sorted(new["fields"].items()):
+        was = {f for k, x in old["fields"].get(tool, {}).items() if k in calls for f in x}
+        lost = {f for f in was.difference(*calls.values()) if not marked(f)}
         # вместе с полем пропадает и всё вложенное: называем только верхнее
         out += [
             {"id": f"field.{tool}.{f}", "tool": tool, "field": f}
@@ -447,15 +449,23 @@ def compare(new: dict[str, Any], old: dict[str, Any]) -> dict[str, Any]:
         given = {x.arg for x in call.keywords}
         return any("param" not in s or (s["param"] in given) != s.get("need", False) for s in near)
 
+    def emptied(k: str, x: str) -> bool:
+        """Опустело то, что раньше было заполнено. Новый пустой список в ответе без списков - просто новое поле."""
+        near = old["fields"].get(tool_of(k), {}).get(k, ())
+        full = {f.split(".")[0] for f in near if re.match(r"\w*(\[\]|\.)", f)}
+        return x in ("null", '""', "[]", "{}") or any(f != "_meta" and not marked(f) for f in full)
+
     # Раньше не нашлось ничего, а теперь отказ: верно, если он называет то, о чём спросили.
     named = lambda k, x: any(v in x for v in re.findall(r"'([^']+)'", k))  # noqa: E731
     was = {k for k, x in old.get("blank", {}).items() if x != "null"}
     gone = {
         k: f"отказ: {x}" for k, x in new.get("refused", {}).items() if (k not in was or not named(k, x)) and not due(k)
     }
-    gone |= {k: "ответ пуст" for k in new.get("blank", {}) if k not in old.get("blank", {})}
+    gone |= {
+        k: "ответ пуст" for k, x in new.get("blank", {}).items() if k not in old.get("blank", {}) and emptied(k, x)
+    }
     refused = [
-        {"id": f"call.{k}", "tool": k.split(" ")[1].partition("(")[0], "what": x}
+        {"id": f"call.{k}", "tool": tool_of(k), "what": x}
         for k, x in gone.items()
         if (k in old.get("answered", ()) or k in was) and k not in seen
     ]

@@ -132,6 +132,7 @@ def _inside(path: str, root: ET.Element) -> Iterator[tuple[str, str, str]]:
 
 LINKS: dict[str, list[Link]] = {}
 UNSEEN_IN: dict[str, set[tuple[str, str]]] = {}  # объект → кто его называет в свойстве, которого программа не собирает
+AS_OBJECT: dict[str, list[Link]] = {}  # определяемый тип держит сам объект: такую ссылку можно и не считать
 
 
 def _collect() -> None:
@@ -153,6 +154,10 @@ def _collect() -> None:
             LINKS.setdefault(target, []).append(Link(used_in, path, kind, line))
     for target, near in UNSEEN_IN.items():
         near -= {(x, path) for x, path in near if path in {y.path for y in LINKS.get(target, [])}}
+    for (folder, name), o in MODEL.items():
+        for target in _named(" ".join(x for x in o.types if "Object." in x)) if folder == "DefinedTypes" else ():
+            near = [x for x in LINKS[target] if x.used_in == f"DefinedType.{name}.Type"]
+            AS_OBJECT.setdefault(target, []).append(near[0])
 
 
 _collect()

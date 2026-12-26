@@ -27,10 +27,12 @@ from .rows import (
     REGIONS,
     TEXTS,
     UNLISTED,
+    UNSEEN,
     _numbered,
     _types,
     line_of,
     owner,
+    unseen,
 )
 from .whole import OPTIONS, ORDER, OVERRIDE, PROFILE, _outer, _profile, same
 
@@ -48,10 +50,7 @@ class Need(NamedTuple):
 
 def odd_rows(n: Need) -> list[str]:
     got, want = Counter(list(n.got)), Counter(list(n.want))
-    lost = want - got
-    for x in n.maybe:
-        if x in lost:
-            del lost[x]
+    lost = want - got - Counter(list(n.maybe))
     size, room = got.total(), want.total() if n.cap is None else n.cap
     out = [f"лишнее: {x}" for x in got - want]
     if size > room:
@@ -170,7 +169,7 @@ def count_matches(a: Answer) -> list[str]:
     """Обе таблицы идут от большего числа к меньшему, при равном - по имени; top режет обе."""
     kinds = tuple("." + x for x in a.args.get("file_types", "bsl").split(","))
     near = [p for p in TEXTS if p.endswith(kinds) and _under(p, a.args.get("path", ""))]
-    found = _hits(a, [p for p in near if p in FILES or a.v["extensions_included"]], fold=True)
+    found = _hits(a, [p for p in near if p in FILES or a.v.get("extensions_included", True)], fold=True)
     size = {p: len(x) for p, x in found.items()}
     out = [] if a.v["files_matched"] == len(size) else [f"файлов {a.v['files_matched']}, в эталоне {len(size)}"]
     if a.v["occurrences"] != sum(size.values()):
@@ -204,9 +203,16 @@ def _hinted(a: Answer, name: str) -> bool:
     return not hint or name in known and hint.removeprefix("CommonModule.") == known[name][0]
 
 
+def _bound(name: str) -> set[str]:
+    """Где метод назначен обработчиком или перехвачен. Это не вызов: у такой строки ответа свой call_kind."""
+    at = rf"<(?:Event|Action|Handler|MethodName)\b[^>]*>(?:\w+\.)*{name}<|^&\w+\(\"{name}\"\)"
+    return {p for p, x in TEXTS.items() if re.search(at, x, re.M)}
+
+
 def find_callers(a: Answer) -> list[str]:
     want, maybe = _callers(a, a.args["proc_name"])
-    got = [(x["file"], x["line"]) for x in a.v]
+    ties = {p for p in _bound(a.args["proc_name"]) if p.endswith(".xml")}
+    got = [(x["file"], x["line"]) for x in a.v if x["file"] not in ties]
     if not _hinted(a, a.args["proc_name"]):  # каких вызовов не хватает, не сверить, но другого метода среди них нет
         near = [(p, n) for p, _, n in want]
         return odd_rows(Need(got, near, None, near))
@@ -219,10 +225,14 @@ def find_callers(a: Answer) -> list[str]:
 def find_callers_context(a: Answer) -> list[str] | Need:
     """С непонятной подсказкой список пуст или полон."""
     want, maybe = _callers(a, a.args["proc_name"])
+    rows = [x for x in a.v["callers"] if x.get("call_kind", "call") in ("call", "background")]
+    ties, cap = [x["file"] for x in a.v["callers"] if x not in rows], a.args.get("limit")
+    if ties and (alien := set(ties) - _bound(a.args["proc_name"])):
+        return [f"метод там не назначен: {x}" for x in sorted(alien)]
     if a.args.get("offset") or not _hinted(a, a.args["proc_name"]) and not a.v["callers"]:  # со смещением - beyond
         return []
-    rows = [x for x in a.v["callers"] if x.get("call_kind", "call") in ("call", "background")]
-    return Need([(x["file"], x["caller_name"], x["line"]) for x in rows], want, a.args.get("limit"), maybe)
+    cap = cap and max(cap - len(ties), 0)
+    return Need([(x["file"], x["caller_name"], x["line"]) for x in rows], want, cap, maybe)
 
 
 def find_call_hierarchy(a: Answer) -> list[str] | Need:
@@ -272,6 +282,13 @@ def _attributes(a: Answer) -> list[Any]:
         for x, kind in re.findall(r"<AddressingAttribute .*?<Name>(\w+)<.*?<v8:Type>([^<]+)<", o.kids):
             out.append((folder, name, None, x, "addressing_attribute", _types(kind)))
     return [x for x in out if _asks(a, category=x[0], object_name=x[1], name=x[3], kind=x[4])]
+
+
+def _unseen(a: Answer) -> list[Any]:
+    """Элементы, которых программа пока не показывает, если они подходят под отбор."""
+    near = [(folder, name, None, x, wrong) for (folder, name), y in UNSEEN.items() for x, (_, wrong, _) in y.items()]
+    near = [x for x in near if _asks(a, category=x[0], object_name=x[1], name=x[3])]
+    return [x[:4] for x in near if not a.args.get("kind") or not re.search(x[4], a.args["kind"])]
 
 
 def _predefined(a: Answer, inner: bool = False) -> list[Any]:
@@ -362,10 +379,11 @@ class Table(NamedTuple):
 TABLES = {
     "find_attributes": Table(
         lambda x: (
-            *(x[k] for k in ("category", "object_name", "ts_name", "attr_name", "attr_kind")),
-            _types(x["attr_type"]),
+            *(x[k] for k in ("category", "object_name", "ts_name", "attr_name")),
+            *(() if unseen(x) else (x["attr_kind"], _types(x["attr_type"]))),
         ),
-        _attributes,
+        lambda a: _attributes(a) + _unseen(a),
+        _unseen,
     ),
     "find_predefined": Table(
         lambda x: (x["category"], x["object_name"], x["item_name"]), _predefined, lambda a: _predefined(a, True)
@@ -504,7 +522,7 @@ def find_references_to_object(a: Answer) -> list[str]:
     want = [x for x in refs.LINKS.get(name, []) if not kinds or x.kind in kinds]
     if a.stand == "edt":  # состав и предопределённые записаны там в файле самого объекта
         want = [x._replace(line=None, path=re.sub(r"/Ext/(Content|Predefined)\.xml$", ".xml", x.path)) for x in want]
-    maybe = [x for x in want if a.stand == "cf-live" and x.kind in refs.INDEXED]
+    maybe = [x for x in want if a.stand == "cf-live" and x.kind in refs.INDEXED] + refs.AS_OBJECT.get(name, [])
     room = a.args.get("limit")
     out = odd_rows(Need([x for x in rows if x not in new], want, room and room - len(new), maybe))
     return out + (odd_rows(_uses(a, name, a.v["code_usages"])) if a.args.get("include_code") else [])
@@ -609,9 +627,9 @@ def get_object_profile(a: Answer) -> list[str]:
             out += [f"раздел {k} {'потерян' if k in asked else 'лишний'}"] * ((k in asked) != (k in got))
             continue
         out += [] if same(got[k][:2], PROFILE[k][:2]) else [f"{k}: {got[k][:2]}, а должно быть {PROFILE[k][:2]}"]
-        out += [
-            f"{k}: {x}" for x in odd_rows(Need(map(repr, got[k][2]), map(repr, PROFILE[k][2]), a.args.get("limit")))
-        ]
+        want = PROFILE[k][2]  # строка с новым полем где-нибудь внутри - та же строка
+        rows = [next((w for w in want if same(x, w)), x) for x in got[k][2]]
+        out += [f"{k}: {x}" for x in odd_rows(Need(map(repr, rows), map(repr, want), a.args.get("limit")))]
     return out
 
 

@@ -13,7 +13,7 @@ from .effects import BASE, BY_OBJECT, CALLERS, CALLS, EFFECTS, INDEX_ONLY, USES
 from .flaws import FLAWS, mend
 from .lab import Answer, Lab, code
 from .narrow import narrow
-from .rows import EXT_FILES, FILES, line_of, owner
+from .rows import EXT_FILES, FILES, familiar, line_of, owner
 from .server import Down, Server
 from .sweep import known_names
 from .units import NEEDS_OTHER
@@ -547,7 +547,7 @@ def objects(lab: Lab) -> None:
             continue
         a = lab.call("get_object_full_structure", {"name": full})
         with lab.part(f"kind.{o.kind}.структура.{o.name}", a):
-            v = a.v or {}
+            v = familiar(a.v or {})
             want = {
                 "attributes": [x[0] for x in o.attrs],
                 "dimensions": [x[0] for x in o.dims],
@@ -570,7 +570,9 @@ def objects(lab: Lab) -> None:
         a = lab.call("find_attributes", {"object_name": o.name})
         with lab.part(f"kind.{o.kind}.реквизиты.{o.name}", a):
             rows2 = [
-                (x["attr_name"], x.get("attr_kind"), x.get("ts_name")) for x in a.v or [] if x.get("category") == folder
+                (x["attr_name"], x.get("attr_kind"), x.get("ts_name"))
+                for x in familiar(a.v or [])
+                if x.get("category") == folder
             ]
             got2 = {x for x in rows2 if not x[0].startswith("др_")}
             need = {(c[0], "ts_attribute", t[0]) for t in o.tabs for c in t[1]}
@@ -856,6 +858,10 @@ PROFILE = (
         ("find_event_subscriptions", {}),
         ("find_roles", {"object_name": "Документ"}),
         ("find_exchange_plan_content", {"name": "Филиалы"}),
+        # строка на стенде одна: видно, что вызов с пределом не ломается, но не то, что предел действует
+        ("find_functional_options", {"object_name": "Склады", "limit": 1}),
+        ("get_overrides", {"method_name": "ОкруглитьСумму", "limit": 1}),
+        ("find_register_movements", {"document_name": "ЗаказПокупателя", "posting_calls_offset": 100}),
     ]
 )
 
@@ -907,13 +913,12 @@ def parity(lab: Lab) -> None:
             b = lab.call(t, to_edt(args) if stand == "edt" else args, stand)
             with lab.part(f"same.{stand}.{call}", b):
                 (x, one), (y, two) = mend("cf", t, a.v, b.v), mend(stand, t, b.v, a.v)
-                d = ["отказ: " + b.raw[:300]] if b.error else names.delta(names.value(x), names.value(y))
-                if d and stand == "cf-live" and _admits(b.v):  # ответ сам предупреждает, что без индекса он неполон
-                    continue
+                d = ["отказ: " + b.raw[:300]] if b.error else names.delta(*(names.value(familiar(z)) for z in (x, y)))
+                short = bool(d) and stand == "cf-live" and _admits(b.v)  # сам предупреждает, что без индекса он неполон
                 lab.add(
                     f"same.{stand}.{call}",
                     f"{call}: {title} - тот же ответ",
-                    None if a.blank and b.blank else not d,  # пусто везде: это ещё не согласие
+                    None if a.blank and b.blank else not d or short,  # пусто везде: это ещё не согласие
                     tool=t,
                     param=next(iter(args), None),
                     area=kind,
@@ -921,9 +926,10 @@ def parity(lab: Lab) -> None:
                     cause=f"{kind}-{t}",
                     call=b,
                     expected="ответ по выгрузке Конфигуратора с индексом: " + a.raw[:500],
-                    actual="\n".join(d),
+                    actual="" if short else "\n".join(d),
+                    note="Ответ без индекса сам предупреждает о неполноте." if short else "",
                 )
-                for f in (f for f in FLAWS if (f.pair, f.tool) == (stand, t)):
+                for f in (f for f in FLAWS if (f.pair, f.tool) == (stand, t) and not short):
                     lab.add(
                         f"same.{stand}.{call}.{f.name}",
                         f"{call}: {title} - {f.title}",

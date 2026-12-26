@@ -70,7 +70,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [same, killed_once, hung, slow, no_start, edt_down, index_once, http_once, param, helper_param, enum, enum_null, list_new, list_lost, tool, helper, type, field, empty, wrong, stranger, owner, extra, filter_lost, summary_lost, ref_lost, usage_twice, order, alien_row, alien_flow, 'null', noise, param_once, field_once, accepted, accepted_other, no_version, no_network, previous, previous_once, blind, old_blind, scanner_bug, bad_key, bad_baseline, bad_source, bad_release]
+        case: [same, killed_once, hung, slow, no_start, edt_down, index_once, http_once, param, helper_param, enum, enum_null, list_new, list_lost, tool, helper, type, field, empty, wrong, stranger, owner, extra, filter_lost, summary_lost, ref_lost, usage_twice, order, alien_row, alien_flow, 'null', field_rare, enum_values, flag, flag_error, mark_gone, new_empty, new_rows, noise, param_once, field_once, accepted, accepted_other, no_version, no_network, previous, previous_once, blind, old_blind, scanner_bug, bad_key, bad_baseline, bad_source, bad_release]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:

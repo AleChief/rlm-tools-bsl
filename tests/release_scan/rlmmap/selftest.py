@@ -9,22 +9,11 @@ from .effects import EFFECTS
 from .lab import Lab
 from .stands import Stand
 
-# Здесь значение совпадает с действием по умолчанию: проверяется, что вызов не ломается.
+# С этими значениями ответ и должен быть тем же, что без параметра: проверяется, что вызов не ломается.
 SAME = {
     ("get_module_outline", "no_live"),
     ("get_object_modules", "no_live"),
     ("find_call_hierarchy", "direction"),
-    ("find_event_subscriptions", "custom_only"),
-    ("find_register_movements", "posting_calls_offset"),
-    ("find_functional_options", "limit"),
-    ("get_overrides", "limit"),
-    ("get_overrides", "method_name"),
-    ("find_path", "to_hint"),
-    ("search_objects", "query"),
-    ("find_exchange_plan_content", "name"),
-    ("find_callers", "module_hint"),
-    ("find_callers_context", "module_hint"),
-    ("help", "task"),
 }
 DAMAGE = {
     "Documents/ЗаказПокупателя.xml": ("<Name>Срочный</Name>", "<Name>Срочно</Name>"),

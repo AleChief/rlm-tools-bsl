@@ -62,7 +62,7 @@ def _profile(v: dict[str, Any]) -> Any:
 
 
 def _part(v: dict[str, Any], section: str, *keys: str) -> Any:
-    return v["sections"][section]["summary"], pick(v["sections"][section]["items"], *keys)
+    return {"partial": False, **v["sections"][section]["summary"]}, pick(v["sections"][section]["items"], *keys)
 
 
 OVERRIDE = [
@@ -171,6 +171,12 @@ INFO = {
     "common_module_props_count": sum(k == "CommonModules" for k, _ in MODEL),
     "declared_register_records_count": 3,
 }
+# Что держит определяемый тип: вид типа программа пока не называет.
+HELD = {"CatalogRef.Контрагенты": "Catalog.Контрагенты", "CatalogObject.Контрагенты": "Catalog.Контрагенты"}
+HELD |= {"DocumentObject.ЗаказПокупателя": ORDER, "xs:string": "String"}
+HAS = "fts synonyms regions module_headers extension_overrides form_elements object_attributes predefined_items"
+HAS += " metadata_references metadata_code_usages declared_register_records role_flags common_module_props constants"
+INFO |= {f"has_{k}": True for k in [*HAS.split(), "templates"]}
 # fmt: off
 WHOLE: list[tuple[str, str, str, dict[str, Any], Callable[[Any], Any], Any]] = [
     ("jobs", "Регламентные задания", "find_scheduled_jobs", {}, lambda v: pick(v, "name", "handler_module", "handler_procedure", "use", "restart_on_failure"),
@@ -202,7 +208,7 @@ WHOLE: list[tuple[str, str, str, dict[str, Any], Callable[[Any], Any], Any]] = [
     ("ext.changes", "Доработки по приставке", "find_custom_modifications", {"object_name": "ОбщегоНазначения", "custom_prefixes": ["др_"]},
         lambda v: (v["object_name"], v["prefixes_used"], [(x["path"], x["total_procedures"], pick(x["custom_procedures"], "name")) for x in v["modifications"]]), ("ОбщегоНазначения", ["др_"], [(f"../ext/{COMMON}", 1, [("др_ОкруглитьСумму",)])])),
     ("print", "Печатная форма", "find_print_forms", {"object_name": "ЗаказПокупателя"}, lambda v: (v["object"], pick(v["print_forms"], "name", "presentation", "presentation_source", "file")), ("ЗаказПокупателя", [("Счет", "Счёт на оплату", "literal", MANAGER)])),
-    ("types", "Определяемый тип", "find_defined_types", {"name": "Владелец"}, lambda v: (v["name"], sorted(set(v["types"])), v["path"]), ("Владелец", ["Catalog.Контрагенты", ORDER, "String"], "DefinedTypes/Владелец.xml")),
+    ("types", "Определяемый тип", "find_defined_types", {"name": "Владелец"}, lambda v: (v["name"], sorted({HELD.get(x.removeprefix("cfg:"), x) for x in v["types"]}), v["path"]), ("Владелец", ["Catalog.Контрагенты", ORDER, "String"], "DefinedTypes/Владелец.xml")),
     ("plan", "Состав плана обмена", "find_exchange_plan_content", {"name": "Филиалы"}, lambda v: pick(v, "ref", "auto_record"), [("Catalog.Контрагенты", True), ("Constant.ОсновнойСклад", False), (ORDER, False)]),
     ("subscriptions", "Подписки документа", "find_event_subscriptions", {"object_name": "ЗаказПокупателя"}, _sources, [("ПередЗаписьюЗаказа", "exact", "type", ["DocumentObject.ЗаказПокупателя"], []), ("ПриЗаписиВладельца", "set", "set", [], ["DefinedType.Владелец"])]),
     ("path", "Путь вызовов", "find_path", {"from_name": "ОбработкаПроведения", "to_name": "ОкруглитьСумму"}, lambda v: [(x["name"], x["module_path"], x["call_line"]) for x in v["path"]],
@@ -229,7 +235,7 @@ WHOLE: list[tuple[str, str, str, dict[str, Any], Callable[[Any], Any], Any]] = [
         [("Список", ORDER, "ВЫБРАТЬ Документ.Номер ИЗ Документ.ЗаказПокупателя КАК Документ")]),
     ("enum.fields", "Значения перечисления у реквизита", "get_object_full_structure", {"name": "Catalog.Номенклатура"}, lambda v: v["enum_values_for_typed_refs"],
         {"EnumRef.ВидыЦен": [{"name": "Оптовая", "synonym": "Оптовая цена"}, {"name": "Розничная", "synonym": "Розничная цена"}]}),
-    ("callers", "Кто вызывает метод и как", "find_callers_context", {"proc_name": "Пересчитать", "module_hint": "Цены"}, lambda v: [x for x in pick(v["callers"], "caller_name", "line", "call_kind") if x[0] != "ОдноимённыйПараметр"],  # о нём calls.*.лишние
+    ("callers", "Кто вызывает метод и как", "find_callers_context", {"proc_name": "Пересчитать", "module_hint": "Цены"}, lambda v: [x for x in pick(v["callers"], "caller_name", "line", "call_kind") if x[0] != "ОдноимённыйПараметр" and x[2] in ("call", "background")],  # о нём calls.*.лишние
         [("ВФоне", 22, "background"), ("ДваРаза", 6, "call"), ("ДваРаза", 7, "call"), ("ДругимРегистром", 21, "call"), ("Прямо", 2, "call"), ("ЧерезПеременную", 12, "call")]),
     ("path.triggers", "Кто запускает последний метод пути", "find_path", {"from_name": "ОбработатьЗаказ", "to_name": "ОкруглитьСумму", "include_triggers": True},
         lambda v: [(x["name"], pick(x["triggers"], "edge_type", "source_kind", "source_name", "detail", "caller_name", "resolved")) for x in v["path"]],
@@ -242,11 +248,19 @@ WHOLE: list[tuple[str, str, str, dict[str, Any], Callable[[Any], Any], Any]] = [
     ("total.regions", "Области по видам объектов", "search_regions", {"count_only": True, "group_by": "category"}, lambda v: (v["groups"], v["groups_total"], v["groups_returned"]), ([{"key": "CommonModules", "count": 3}, {"key": "Documents", "count": 2}], 2, 2)),
     ("total.modules", "Число модулей вида", "find_by_type", {"meta_type": "Catalogs", "count_only": True}, lambda v: (v["total"], v["unique_objects"], v["total_main"], v["total_extensions"]), (4, 2, 4, 0)),
     ("profile", "Карточка документа", "get_object_profile", {"name": ORDER}, _profile, PROFILE),
-    ("header", "Описание модуля", "search_module_headers", {"query": "Рассчитывает"}, lambda v: pick(v, "module_path", "header_comment", "header_truncated"), [(ORDERS, "Рассчитывает сумму строки заказа покупателя.", False)]),
-    ("index", "Сводка индекса", "get_index_info", {}, lambda v: ({k: v[k] for k in INFO}, [k for k, x in v.items() if k.startswith("has_") and not x]), (INFO, [])),
+    ("header", "Описание модуля", "search_module_headers", {"query": "Рассчитывает"}, lambda v: [*pick(v, "module_path", "header_comment"), v[0].get("header_truncated", False)], [(ORDERS, "Рассчитывает сумму строки заказа покупателя."), False]),
+    ("index", "Сводка индекса", "get_index_info", {}, lambda v: {k: v[k] for k in INFO}, INFO),
     ("counts", "Вхождения по видам объектов", "count_matches", {"pattern": "Цены"}, lambda v: pick(v["groups"], "key", "count"),
         sorted((k.folder, n) for k in m.KINDS.values() if (n := sum(t.lower().count("цены") for p, t in TEXTS.items() if p.endswith(".bsl") and p.startswith(k.folder + "/"))))),
 ]
+# Под такой отбор на эталоне попадает всё, поэтому и ответ должен быть тем же: раздел из WHOLE, параметр, значение.
+KEPT: list[tuple[str, str, Any]] = [
+    ("http", "name", "Обмен"), ("ws", "name", "Обмен"), ("xdto", "name", "Формат"), ("modules", "flag", "server"),
+    ("unresolved", "layer", "main"), ("unresolved", "reasons", ["method_missing"]), ("option.code", "include_code", True),
+    ("overrides", "object_name", "ОбщегоНазначения"), ("ext.overrides", "object_name", "ОбщегоНазначения"),
+    ("path", "max_depth", 4), ("data", "max_depth", 4), ("data", "kinds", ["attribute_type"]),
+]
+WHOLE += [(f"{x[0]}.{p}", f"{x[1]}, {p}={v!r}", x[2], {**x[3], p: v}, *x[4:]) for cid, p, v in KEPT for x in WHOLE if x[0] == cid]
 # fmt: on
 
 

@@ -242,7 +242,9 @@ class Session:
             self.run(PRELUDE)
 
     def run(self, code: str, timeout: float = 90) -> dict[str, Any]:
-        return answer(self.s.tool("rlm_execute", {"session_id": self.id, "code": code}, timeout)[1])
+        bad, text = self.s.tool("rlm_execute", {"session_id": self.id, "code": code}, timeout)
+        v = answer(text)
+        return {**v, "error": "isError: true, а ошибки в ответе нет"} if bad and not v.get("error") else v
 
     def show(self, expr: str, timeout: float = 90) -> str:
         r = self.run(f"_show(lambda: {expr})", timeout)
@@ -254,7 +256,7 @@ def answer(text: str) -> dict[str, Any]:
         v = json.loads(text)
     except ValueError:
         v = None
-    return v if isinstance(v, dict) else {"error": text}
+    return v if isinstance(v, dict) else {"error": text or "пустой ответ"}
 
 
 def traces(text: str) -> list[str]:

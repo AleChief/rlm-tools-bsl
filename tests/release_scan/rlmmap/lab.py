@@ -11,6 +11,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from .names import WORD
 from .server import Down, Server, crashed, traces
 from .stands import Stand
 from .units import READS
@@ -24,12 +25,18 @@ AREAS = {
     "contract": "Протокол",
     "source": "Исходный код",
 }
+LIMITS = ("limit", "details_limit", "top", "max_files", "max_results", "offset", "posting_calls_offset")
 TYPES = {"True": "boolean", "False": "boolean", "None": "любой"}
 # Время, номера и пути: меняются от запуска к запуску.
 VOLATILE = r'("(?:elapsed_ms|total_elapsed_ms|rank|built_at|created_at|updated_at|last_used_at|mtime|index_age_days|pid|git_head_commit)": )(?:"[^"]*"|[-\d.]+)'
 HOME = re.compile(r"[/\\]+".join(re.escape(x.strip("/\\")) for x in Path.home().parts) + r"(?![\w.-])")
-# Списки того, чего не хватило, и предупреждения: пустой - хороший знак.
-SHORTAGE = re.compile(r"(warnings|hints?|skipped\w*|dropped\w*|missing\w*|errors|unresolved\w*)$")
+# Из этих слов программа составляет имена пометок: чего нет в ответе, что не прочитано, где он неточен, какой предел
+# сработал. Пропавшая пометка - хороший знак. Имена взяты из исходников, это проверяет test_marks_are_named_by_the_program.
+MARKS = "partial truncated unavailable unsupported unproven unresolved unreadable incomplete ignored skipped failed"
+MARKS += " failures error errors warning warnings hint hints ambiguous budget cap not lost stale complete"
+NOTES = "has_more precision slow_fallback runtime_filtered non_export_target extensions_included"  # имена целиком
+MARK = re.compile(rf"(\w+_)?({MARKS.replace(' ', '|')})(_\w+)?|\w+_(reason|exact|available)|{NOTES.replace(' ', '|')}")
+NOT_MARKS = {"target_hint", "from_hint", "to_hint", "hint_applied", "by_reason"}  # слово то же, а это данные
 
 
 def hide(text: str) -> str:
@@ -47,21 +54,30 @@ def norm(text: str) -> str:
     return re.sub(VOLATILE, r"\g<1>0", hide(text))
 
 
-def fields(o: Any, at: str = "") -> set[str]:
+def fields(o: Any, at: str = "", cut: bool = False) -> set[str]:
     """Пути полей JSON: rows[].path. Ключ, который сам данные (имя объекта или файла), записан как «*».
 
-    Непустой список отмечен как rows[]: список, который опустел везде, - такая же пропажа, как пропавшее поле."""
+    Непустой список отмечен как rows[]: список, который опустел везде, - такая же пропажа, как пропавшее поле.
+    cut: в вызове задан предел. Тогда truncated=true и has_more=true - данные: без них не видно, что ответ урезан."""
     if isinstance(o, list):
-        here = {at + "[]"} if o and not SHORTAGE.search(at) else set()
-        return {p for v in o for p in fields(v, at + "[]")} | here
+        return {p for v in o for p in fields(v, at + "[]", cut)} | ({at + "[]"} if o else set())
     out: set[str] = set()
     if isinstance(o, dict):
         for k, v in o.items():
-            p = (at + "." if at else "") + (k if re.fullmatch(r"[a-z_][a-z0-9_]*", k) else "*")
-            if v not in (None, "") or SHORTAGE.search(p):  # null и пустая строка ничего не сообщают
+            p = (at + "." if at else "") + (k if WORD.fullmatch(k) else "*")
+            if v not in (None, ""):  # null и пустая строка ничего не сообщают
                 out.add(p)
-            out |= fields(v, p)
+            if cut and v is True and re.fullmatch(r"(\w+_)?truncated|has_more", k):
+                out.add(f"{p}=true")
+            out |= fields(v, p, cut)
     return out
+
+
+def marked(path: str) -> bool:
+    """Поле - пометка или часть пометки. reason и reasons - пометки только в _meta: в строке это данные."""
+    parts = path.replace("[]", "").split(".")
+    near = [b for a, b in zip(["", *parts], parts) if a == "_meta" and b in ("reason", "reasons")]
+    return bool(near) or any(MARK.fullmatch(x) and x not in NOT_MARKS for x in parts)
 
 
 class Answer:
@@ -85,21 +101,22 @@ class Answer:
 
     @property
     def blank(self) -> bool:
-        """Удачный ответ без данных: пустое значение или словарь, где пуст каждый список."""
+        """Удачный ответ без данных: пустое значение или словарь, где пуст каждый список. Если в словаре есть число
+        найденного, found или тексты по файлам, ответ не пуст, даже когда рядом появился новый пустой список."""
         if self.error or not self.v or not isinstance(self.v, dict):
             return not self.error and self.v in (None, "", [], {})
-        kept = [x for k, x in self.v.items() if isinstance(x, (list, dict)) and k != "_meta" and not SHORTAGE.search(k)]
-        return bool(kept) and not any(kept)
+        if "found" in self.v or self.v.get("total") or self.v.get("total_lines"):
+            return False
+        kept = {k: x for k, x in self.v.items() if k != "_meta" and not marked(k)}
+        lists = [x for x in kept.values() if isinstance(x, (list, dict))]
+        return bool(lists) and not any(lists) and all(WORD.fullmatch(k) for k in kept)
 
-    def shape(self) -> list[str] | None:
-        """Из чего состоит удачный ответ. None - ответа нет."""
-        return None if self.error else shape(self.v)
 
-
-def shape(v: Any) -> list[str]:
+def shape(v: Any, cut: bool = False) -> list[str]:
+    """Из чего состоит удачный ответ."""
     if isinstance(v, str):  # текст: отчёт или тело метода
         return ["текст"] if v.strip() else []
-    return sorted(fields(v))
+    return sorted(fields(v, cut=cut))
 
 
 def code(tool: str, args: dict[str, Any]) -> str:
@@ -161,6 +178,7 @@ class Lab:
         self.calls: dict[str, Answer] = {}
         self.count = 0
         self.snap: dict[str, dict[str, Any]] = {}
+        self.fields: dict[str, dict[str, set[str]]] = {}  # инструмент → удачный вызов → поля ответа
         self.used: dict[tuple[str, str], int] = {}  # параметр передан в удачном вызове
         self.bare: set[tuple[str, str]] = set()  # удачный вызов обошёлся без него
         self.took: dict[str, set[str]] = {}  # инструмент.параметр → строки, принятые в удачных вызовах
@@ -250,18 +268,24 @@ class Lab:
             self.calls[key] = a
             self.count += 1
             if not a.error:
+                self.remember(tool, key, a.v, not args.keys().isdisjoint(LIMITS))
                 for p in args:
                     self.used[tool, p] = self.used.get((tool, p), 0) + 1
                 self.bare |= {(tool, p) for p in self.schema.get(tool, {}).get("params", ()) if p not in args}
             elif re.match(INNER, a.raw):
                 self.crashes.append(a)
         if keep and key not in self.snap:
-            self.save(key, tool, args, stand, a.raw, a.shape())
+            self.save(key, tool, args, stand, a.raw)
         return a
 
-    def save(self, key: str, tool: str, args: dict, stand: str, answer: str, shape: list[str] | None) -> None:
-        """Запомнить ответ для сравнения с другой версией."""
-        self.snap[key] = {"tool": tool, "args": args, "stand": stand, "answer": answer[:6000], "fields": shape}
+    def remember(self, tool: str, key: str, v: Any, cut: bool = False) -> None:
+        """Поля удачного ответа. С прошлой версией они сравниваются у каждого вызова, а не только у тех, чей текст сохранён."""
+        with self.lock:
+            self.fields.setdefault(tool, {}).setdefault(key, set()).update(shape(v, cut))
+
+    def save(self, key: str, tool: str, args: dict, stand: str, answer: str) -> None:
+        """Запомнить текст ответа, чтобы показать на карте, чем он отличается от прежнего."""
+        self.snap[key] = {"tool": tool, "args": args, "stand": stand, "answer": answer[:6000]}
 
     def add(
         self,

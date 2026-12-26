@@ -8,12 +8,11 @@ import re
 from typing import Any
 
 from .flaws import mend
-from .lab import Answer, Lab
+from .lab import LIMITS, Answer, Lab
 from .names import FIELDS, WORD
 from .narrow import narrow
 from .rows import LISTS, PATHS, as_cf, odd, partial, strangers
 
-LIMITS = ("limit", "details_limit", "top", "max_files", "max_results", "offset", "posting_calls_offset")
 CUT = re.compile(r"^scanned|(returned|truncated|truncated_by|has_more|offset)$")  # зависит от limit по делу
 
 

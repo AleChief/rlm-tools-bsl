@@ -139,6 +139,81 @@ def _collect() -> None:
 
 _collect()
 
+# Элементы, которых программа пока не показывает: признаки учёта, графы журнала, измерения последовательности. Когда они
+# появятся, их имя, тип и вид сверяются с эталоном. Как назовут новый вид, неизвестно, поэтому записано, чем он не может быть.
+SPECIAL = {
+    "AccountingFlag": r"dimension|resource|^ts_|^addressing|column",
+    "ExtDimensionAccountingFlag": r"^dimension|resource|^ts_|^addressing|column",
+    "Column": r"dimension|resource|^ts_|^addressing|flag",
+    "Dimension": r"attribute|resource|flag|column",  # у регистров измерения описаны в dims, здесь - последовательность
+}
+PARTS = ("attributes", "dimensions", "resources", "tabular_sections", "addressing_attributes", "predefined_items")
+
+
+def _special(kids: str) -> dict[str, tuple[str, str, set[tuple]]]:
+    """Имя → в каком известном списке ему место, какие виды не подходят, какими могут быть типы."""
+    out = {}
+    for tag, name, body in re.findall(rf"<({'|'.join(SPECIAL)}) .*?<Name>(\w+)<(.*?)</\1>", kids):
+        types = {_types(re.findall(r"<v8:Type>([^<]+)<", body))}
+        if tag == "Column":  # своего типа у графы нет: есть ссылки на реквизиты документов
+            links = re.findall(r">(\w+\.\w+\.\w+\.\w+)<", body)
+            types |= {(None,), _types(links), *(t for x in links for t in TYPES[x.split(".")[-1]])}
+        out[name] = ("dimensions" if tag == "Dimension" else "attributes", SPECIAL[tag], types)
+    return out
+
+
+UNSEEN = {k: x for k, o in MODEL.items() if (x := _special(o.kids))}
+
+
+def unseen(v: Any) -> bool:
+    """Верная строка find_attributes о таком элементе."""
+    if not isinstance(v, dict) or v.get("ts_name") or not v.get("attr_kind"):
+        return False
+    _, wrong, types = UNSEEN.get((v.get("category"), v.get("object_name")), {}).get(v.get("attr_name"), ("", "", ()))
+    return _types(v.get("attr_type")) in types and not re.search(wrong, v["attr_kind"])
+
+
+def _trim(v: dict[str, Any]) -> dict[str, Any]:
+    """Карточка объекта без таких элементов: каждый может быть один раз в своём списке или в новом разделе."""
+    folder = v.get("category") or getattr(m.KINDS.get(str(v.get("object_type"))), "folder", None)
+    near = UNSEEN.get((folder, v.get("object_name") or v.get("name")), {})
+    out = dict(v)
+    for k, rows in v.items() if near else ():
+        left = {n: types for n, (at, _, types) in near.items() if k == at or k not in PARTS}
+        if not isinstance(rows, list):
+            continue
+        out[k] = kept = []
+        for x in rows:
+            name, types = (x.get("name"), x.get("type", "")) if isinstance(x, dict) else (x, "")
+            if isinstance(name, str) and name in left and (types == "" or _types(types) in left[name]):
+                del left[name]
+            else:
+                kept.append(x)
+    return out
+
+
+INNER = {x for t in TEXTS.values() for y in re.findall(r"<ChildItems>.*?</ChildItems>", t, re.S) for x in re.findall(r"<Name>(\w+)<", y)}  # fmt: skip
+
+
+def _ahead(v: Any) -> bool:
+    """Строка, которой пока нет, об этом есть issue: такой элемент, вложенный предопределённый, реквизит или форма
+    расширения, привязка вместо вызова. Она может появиться сначала в ответе по индексу, а без него позже."""
+    if not isinstance(v, dict):
+        return False
+    new = "is_folder" in v and (v.get("item_name") or v.get("name")) in INNER
+    new |= str(v.get("attr_name")).startswith("др_") or "handlers" in v and str(v["form_name"]).startswith("др_")
+    new |= "file" in v and "text" in v and not str(v["file"]).endswith(".bsl")  # find_callers: подписка, задание, форма
+    return new or unseen(v) or _ahead(v.get("detail"))
+
+
+def familiar(v: Any) -> Any:
+    """Ответ без таких строк. Неверная или лишняя остаётся, и её находит обычная сверка."""
+    if isinstance(v, list):
+        return [familiar(x) for x in v if not _ahead(x)]
+    nested = ("children", "items") if isinstance(v, dict) and "is_folder" in v else ()
+    return {k: familiar(x) for k, x in _trim(v).items() if k not in nested} if isinstance(v, dict) else v
+
+
 # ─────────────────────────── имена, файлы и строки ─────────────────────────────
 
 PATHS = ("file", "path", "module_path", "source_file", "source_path", "ext_module_path", "extension_file")
@@ -255,7 +330,7 @@ def _by_name(v: dict[str, Any]) -> dict[str, bool]:
         if v.get(a) in SYNONYMS and b in v and not (unread and v[b] is None):
             bad[b] = v[b] not in SYNONYMS[v[a]]
     for a, b, near in (("name", "type", "synonym"), ("attr_name", "attr_type", "attr_synonym")):
-        if v.get(a) in TYPES and near in v and b in v:
+        if v.get(a) in TYPES and near in v and b in v and not unseen(v):
             bad[b] = _types(v[b]) not in TYPES[v[a]]
     for a, b in (("name", "code"), ("item_name", "item_code")):
         if v.get(a) in PREDEFINED and "is_folder" in v:
@@ -367,6 +442,12 @@ def _of_object(v: dict[str, Any]) -> dict[str, bool]:
     for t in v.get("tabular_sections") or []:
         got = sorted(x["name"] for x in t.get("columns", t.get("attributes", [])))
         bad["tabular_sections"] = bad.get("tabular_sections", False) or got != sorted(cols.get(t["name"], []))
+    if isinstance(v.get("enum_values_for_typed_refs"), dict):
+        enums = re.findall(r"EnumRef\.(\w+)", str((o.attrs, o.dims, o.res, o.tabs, o.kids)))
+        near = {f"EnumRef.{x}": MODEL["Enums", x].values for x in enums}
+        got = v["enum_values_for_typed_refs"].items()
+        got = {k.removeprefix("cfg:"): [(x.get("name"), x.get("synonym")) for x in y] for k, y in got}
+        bad["enum_values_for_typed_refs"] = got != near
     if isinstance(v.get("predefined_items"), list):
         text = TEXTS.get(o.path + "/Ext/Predefined.xml", "")
         every, inner = (
@@ -436,7 +517,7 @@ ONCE |= {"source_type_sets", "modules_scanned", "register_records", "declared_re
 TWICE = (r'^"Catalog.Контрагенты"$', r"DefinedType\.Владелец\.")
 
 
-def _numbers(v: dict[str, Any], cut_top: bool) -> dict[str, bool]:
+def _numbers(v: dict[str, Any], cut_top: bool, key: str) -> dict[str, bool]:
     bad = {k: x > 0 for k, x in v.items() if k.startswith("failed_") and isinstance(x, int)}
     if isinstance(v.get("target_key"), str):
         file, _, method = v["target_key"].partition("::")
@@ -444,6 +525,8 @@ def _numbers(v: dict[str, Any], cut_top: bool) -> dict[str, bool]:
         if v.get("edge_type") == "cfe_override":  # назван модуль основной конфигурации и строка расширения
             near = next((p for p in METHODS if names.path(p) == names.path(file)), "")
             bad["file"] = v["file"] != near or not line_of("../ext/" + near, v["line"]).startswith("&")
+    if key == "_meta":  # счётчики там о списке рядом, а не о списках внутри
+        return bad
     for k, near in COUNTS.items():
         rows = next((v[x] for x in near if isinstance(v.get(x), list)), None)
         if rows is not None and isinstance(v.get(k), int):
@@ -529,9 +612,10 @@ def _odd(v: Any, path: str, cut_top: bool, key: str, known: int) -> list[str]:
         return [f"повтор: {x[:200]}" for x in twice] + [x for i in v for x in _odd(i, path, cut_top, key, known)]
     if not isinstance(v, dict):
         return []
+    v = _trim(v)
     own = next((v[k] for k in ("module_path", *PATHS) if isinstance(v.get(k), str) and v[k] in TEXTS), "")
     path = own or path
-    bad = _by_name(v) | _of_object(v) | _numbers(v, cut_top)
+    bad = _by_name(v) | _of_object(v) | _numbers(v, cut_top, key)
     if own and "annotation" not in v:  # у перехвата файлов несколько, его строку целиком сверяет whole.overrides
         bad |= _by_path(v, own)
     if path in METHODS and "annotation" not in v:

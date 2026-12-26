@@ -35,7 +35,7 @@ CASES = {
     "tool": (1, [], "schema.rlm_help"),
     "helper": (1, [], "schema.find_path"),
     "type": (1, [], "schema.rlm_start.max_llm_calls"),
-    "field": (1, [], "field.find_path._meta.visited_cap"),
+    "field": (1, [], "field.find_path._meta.max_depth"),
     "empty": (1, [], "field.find_exports.[].params[]"),
     "wrong": (1, [], "fact.enum"),
     "stranger": (1, [], "names.search_objects"),
@@ -49,9 +49,16 @@ CASES = {
     "alien_row": (1, [], "rows.find_register_writers"),
     "alien_flow": (1, [], "whole.flow.empty"),
     "null": (1, [], "field.analyze_subsystem.subsystems[].name"),
+    "field_rare": (1, [], "field.find_module.[].form_name"),
+    "enum_values": (1, [], "rows.get_object_full_structure"),
+    "flag": (1, [], "server.flag"),
+    "flag_error": (1, [], "server.flag"),
+    "mark_gone": (0, [], ""),
+    "new_empty": (0, [], ""),
+    "new_rows": (0, [], ""),
     "noise": (1, [], "server.stdout"),
     "param_once": (0, [], "Нестабильно, в одном прогоне из двух  schema.rlm_start.effort"),
-    "field_once": (0, [], "Нестабильно, в одном прогоне из двух  field.find_path._meta.visited_cap"),
+    "field_once": (0, [], "Нестабильно, в одном прогоне из двух  field.find_path._meta.max_depth"),
     "accepted": (0, [], "Принято намеренно  schema.rlm_start.effort"),
     "accepted_other": (1, [], "call.cf find_attributes()"),
     "no_version": (3, ["--baseline", "0.0.1"], "Сравнить не с чем"),
@@ -67,9 +74,9 @@ CASES = {
     "bad_release": (4, ["--release", "0.0.1"], "Не удалось поставить"),
 }
 # что посредник портит и только ли в первом прогоне
-SPOILS = {"killed_once", "hung", "slow", "no_start", "edt_down", "http_once", "param", "helper_param", "enum", "tool", "helper", "type", "field", "empty", "wrong", "stranger", "owner", "extra", "filter_lost", "summary_lost", "ref_lost", "usage_twice", "order", "alien_row", "alien_flow", "null", "noise", "param_once", "field_once", "accepted", "enum_null", "list_new", "list_lost", "accepted_other"}
+SPOILS = {"killed_once", "hung", "slow", "no_start", "edt_down", "http_once", "param", "helper_param", "enum", "tool", "helper", "type", "field", "empty", "wrong", "stranger", "owner", "extra", "filter_lost", "summary_lost", "ref_lost", "usage_twice", "order", "alien_row", "alien_flow", "null", "field_rare", "enum_values", "flag", "flag_error", "mark_gone", "new_empty", "new_rows", "noise", "param_once", "field_once", "accepted", "enum_null", "list_new", "list_lost", "accepted_other"}
 # помощники, чьи ответы он портит
-SPOILED = {"find_path", "find_exports", "find_enum_values", "search_objects", "search_methods", "find_exchange_plan_content", "find_attributes", "git_search", "grep_summary", "find_references_to_object", "find_code_usages", "find_module", "find_register_writers", "analyze_document_flow", "analyze_subsystem"}
+SPOILED = {"find_path", "find_exports", "find_enum_values", "search_objects", "search_methods", "find_exchange_plan_content", "find_attributes", "git_search", "grep_summary", "find_references_to_object", "find_code_usages", "find_module", "find_register_writers", "analyze_document_flow", "analyze_subsystem", "get_object_full_structure"}
 
 
 # ─────────────────────────── посредник ───────────────────────────
@@ -114,13 +121,18 @@ def spoil(name: str, method: str, helper: str, answer: dict) -> None:
         v["available_functions"] = rows
     elif name == "accepted_other" and helper == "find_attributes":  # параметр убран намеренно, но сломан и вызов без него
         v["stdout"] = "!TypeError: посредник: помощник сломан\n"
+    elif name in ("flag", "flag_error") and helper == "rlm_projects" and "projects" in v and "error" not in v:
+        if name == "flag":
+            answer["result"]["isError"] = True
+        else:
+            v["error"] = "посредник: лишний error"
     elif helper in SPOILED and v.get("stdout"):
         try:
             x = json.loads(v["stdout"])
         except ValueError:
             return
         if name in ("field", "field_once") and helper == "find_path":
-            (x.get("_meta") or {}).pop("visited_cap", None)
+            (x.get("_meta") or {}).pop("max_depth", None)
         if name == "empty" and helper == "find_exports":
             for row in x:
                 row["params"] = []
@@ -158,6 +170,22 @@ def spoil(name: str, method: str, helper: str, answer: dict) -> None:
         if name == "null" and helper == "analyze_subsystem":
             for row in x.get("subsystems", []):
                 row["name"] = None
+        if name == "field_rare" and helper == "find_module":  # поле есть только в ответах, чей текст не сохранён
+            for row in x:
+                row["form_name"] = None
+        if name == "enum_values" and x and "enum_values_for_typed_refs" in x:
+            if x.get("object_name") == "ЦеныНоменклатуры":
+                x["enum_values_for_typed_refs"] = {}
+        if name == "mark_gone" and helper == "find_path":  # пометка о пределе исчезла вместе с пределом
+            (x.get("_meta") or {}).pop("visited_cap", None)
+        if name == "new_empty" and isinstance(x, dict) and helper not in ("find_enum_values",):  # поля, которых не было
+            x |= {"notes": [], "extra": {}, "has_new": False}
+        if name == "new_rows" and helper == "find_attributes" and isinstance(x, list):  # признак учёта стал виден
+            mine = {(row["category"], row["attr_name"]): row for row in x if row["object_name"] == "Хозрасчетный"}
+            if ("AccountingRegisters", "Организация") in mine and ("ChartsOfAccounts", "Комментарий") in mine:  # без отбора
+                like = mine["ChartsOfAccounts", "Комментарий"]
+                flag = {"attr_name": "Количественный", "attr_synonym": "Количественный", "attr_kind": "accounting_flag"}
+                x.append({**like, **flag, "attr_type": ["xs:boolean" if like["attr_type"][0][:3] == "xs:" else "Boolean"]})
         v["stdout"] = json.dumps(x, ensure_ascii=False) + "\n"
     else:
         return
