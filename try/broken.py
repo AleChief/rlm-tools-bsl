@@ -367,7 +367,7 @@ def proof(name: str, code: int, base: dict, rep: dict, log: str) -> list[str]:
         out.append(f"в итоге не названо: {word}")
     if want == 1:
         was = {c["id"]: c["status"] for c in base["checks"]}
-        have = {f"field.{a['tool']}.{f}" for a in base["answers"].values() for f in a["fields"] or []}
+        have = {f"field.{t}.{f}" for t, x in base["fields"].items() for had in x.values() for f in had}
         for i in rep["verdict"]["stops"]:
             t, _, p = i.removeprefix("schema.").partition(".")
             fine = t in base["schema"] and (not p or p in base["schema"][t]["params"]) if i.startswith("schema.") else i in have if i.startswith("field.") else was.get(i) == "pass"
