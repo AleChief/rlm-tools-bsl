@@ -268,7 +268,7 @@ def confirm(rep: dict[str, Any], again: dict[str, Any], base: dict[str, Any] | N
 def gone(rep: dict[str, Any], base: dict[str, Any]) -> dict[str, str]:
     """Чего из прошлой версии нет в этом прогоне: {id: что не так} по схеме и полям ответов."""
     schema = {s["id"]: s["what"] for s in schema_changes(base, rep) if s["bad"]}
-    return schema | {f["id"]: "поля нет ни в одном ответе" for f in lost_fields(base, rep)}
+    return schema | {f["id"]: "поля нет или оно пусто во всех ответах" for f in lost_fields(base, rep)}
 
 
 def same_schema(mine: dict[str, Any], other: dict[str, Any], base: dict[str, Any]) -> None:
@@ -298,7 +298,7 @@ def crashed(rep: dict[str, Any], again: dict[str, Any]) -> None:
 
 
 def lost_fields(old: dict[str, Any], new: dict[str, Any]) -> list[dict[str, str]]:
-    """Поля, которых больше нет ни в одном ответе инструмента. Прежние берутся из вызовов, удачных в обеих версиях."""
+    """Поля, которых больше нет ни в одном ответе инструмента или которые везде опустели. Прежние берутся из вызовов, удачных в обеих версиях."""
     have: dict[str, tuple[set[str], set[str]]] = {}
     for key, a in new["answers"].items():
         if a.get("fields") is not None:  # None - ответа не было или он с ошибкой, [] - удачный ответ без полей

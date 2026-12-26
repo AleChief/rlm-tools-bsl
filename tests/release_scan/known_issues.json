@@ -102,8 +102,8 @@
     ]
   },
   {
-    "url": "https://github.com/Dach-Coin/rlm-tools-bsl/issues",
-    "title": "git_search: на Linux выражение с диапазоном [а-я] отвергнуто, а подсказка винит синтаксис Python (issue пока нет)",
+    "url": "https://github.com/Dach-Coin/rlm-tools-bsl/issues/116",
+    "title": "git_search, count_matches: отказ вместо ответа на Linux и на большой выгрузке",
     "causes": [
       "git-range"
     ],

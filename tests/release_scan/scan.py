@@ -159,7 +159,7 @@ def stops(rep: dict, base: dict | None, diff: dict | None, accept: list[dict]) -
             if by[i]["area"] not in report.QUIET and i not in down
         ]
         found += [(s["id"], s["what"]) for s in diff["schema"] if s["bad"]]
-        found += [(f["id"], "больше нет ни в одном ответе") for f in diff["fields"]]
+        found += [(f["id"], "больше нет или пусто во всех ответах") for f in diff["fields"]]
         if not down:  # после падения не выполнилось почти всё, причина уже названа
             found += [(c["id"], "проверка раньше проходила, а теперь не выполнилась") for c in diff["vanished"]]
             found += [(c["id"], f"раньше отвечал, а теперь {c['what']}") for c in diff["refused"]]

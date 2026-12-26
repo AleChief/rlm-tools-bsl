@@ -76,7 +76,7 @@ def look(a: Answer, schema: dict[str, Any]) -> tuple[list[str], list[str]]:
     ):
         try:
             bad += find()
-        except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
+        except (AttributeError, IndexError, KeyError, StopIteration, TypeError, ValueError) as exc:
             # поле пропало или сменило вид: это сбой помощника, а не сканера
             bad.append(f"ответ не разобрать: {type(exc).__name__}: {exc}")
     return out

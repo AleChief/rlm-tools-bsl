@@ -58,7 +58,9 @@ def fields(o: Any, at: str = "") -> set[str]:
     if isinstance(o, dict):
         for k, v in o.items():
             p = (at + "." if at else "") + (k if re.fullmatch(r"[a-z_][a-z0-9_]*", k) else "*")
-            out |= {p} | fields(v, p)
+            if v not in (None, "") or SHORTAGE.search(p):  # null и пустая строка ничего не сообщают
+                out.add(p)
+            out |= fields(v, p)
     return out
 
 

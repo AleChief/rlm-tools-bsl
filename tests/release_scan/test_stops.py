@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import copy
 import http.client
@@ -649,8 +650,8 @@ class Codes(unittest.TestCase):
 
 class Shape(unittest.TestCase):
     def test_paths(self) -> None:
-        value = {"forms": ["a"], "rows": [{"a": 1}, {"b": {"c": None}}], "Имя склада": 1}
-        want = {"forms", "forms[]", "rows", "rows[]", "rows[].a", "rows[].b", "rows[].b.c", "*"}
+        value = {"forms": ["a"], "rows": [{"a": 1}, {"b": {"c": 0, "d": None, "e": ""}}], "Имя склада": 1, "hint": None}
+        want = {"forms", "forms[]", "rows", "rows[]", "rows[].a", "rows[].b", "rows[].b.c", "*", "hint"}
         self.assertEqual(fields(value), want)
         self.assertEqual((shape("Процедура А()"), shape(" ")), (["текст"], []))
 
@@ -666,6 +667,8 @@ class Shape(unittest.TestCase):
 
         self.assertEqual(lost({"kinds": ["a"]}, {"kinds": []}), ["kinds[]"])
         self.assertEqual(lost([{"a": 1}], []), ["[]"], "вложенное отдельно не называем")
+        self.assertEqual(lost({"name": "а", "file": "б", "n": 1}, {"name": None, "file": "", "n": 0}), ["file", "name"])
+        self.assertEqual(lost({"name": None, "hint": "а"}, {"hint": None}), [], "и раньше не было")
         self.assertEqual(lost({"hints": ["a"], "skipped_files": ["b"]}, {"hints": [], "skipped_files": []}), [])
 
     def test_machine_paths_are_hidden(self) -> None:
@@ -1171,7 +1174,8 @@ class Files(unittest.TestCase):
                 ),
             ),
             (sums, ({"occurrences": 10}, {"files_matched": 2})),
-            (field, ({"synonym": "Склад"}, {"type": ["CatalogRef.Склады"]})),
+            (field, ({"synonym": "Склад"}, {"type": ["CatalogRef.Склады"]}, {"synonym": None}, {"type": None})),
+            ({"name": "Карточка", "synonym": None, "template_type": None}, ({"template_type": "SpreadsheetDocument"},)),
             (event, ({"event": "OnWrite"}, {"handler_module": "Цены"}, {"handler": "CommonModule.Цены.Курс"})),
             (order, ({"forms": ["ФормаДокумента"]}, {"forms": [*order["forms"], "ФормаОтчета"]}, {"posting": "Deny"})),
             (flags, ({"global": True}, {"server": False})),
@@ -1785,12 +1789,13 @@ class Files(unittest.TestCase):
         both = paths(*(f"Catalogs/Контрагенты/Ext/{x}Module.bsl" for x in ("Object", "Manager")))
         things = [("Цены", ""), ("ЦеныНоменклатуры", ""), ("Прайс", "Все цены"), ("Прочее", "")]
         issues = [{"file": effects.CALLS, "line": n, "target": "А"} for n in (2, 9)]
-        order = {"category": "Documents", "object_name": "ЗаказПокупателя"}
+        order = {"category": "Documents", "object_name": "ЗаказПокупателя", "outline": [], "orphan_methods": []}
+        order["writers"] = [{"document": "ЗаказПокупателя"}]
         lines = [{"line": 1}, {"line": 9}]
         for tool, args, wrap, right in (
             ("find_files", {"name": "Цены.xml"}, "", [near[0], near[2]]),
             ("find_files", {"name": "Цены"}, "", [*near]),
-            ("find_register_writers", {}, "declared_documents", ["ЗаказПокупателя", "Черновик"]),
+            ("find_register_writers", {"register_name": "ТоварыНаСкладах"}, "declared_documents", ["ЗаказПокупателя", "Черновик"]),
             ("find_module", {"name": "Контрагенты"}, "", both),
             ("find_module", {"name": "Цены"}, "", paths(prices, "Catalogs/Контрагенты/Ext/ObjectModule.bsl")),
             ("find_module", {"name": "Цен"}, "", paths(prices, sets)),
@@ -1800,6 +1805,7 @@ class Files(unittest.TestCase):
             ("find_unresolved_calls", {}, "issues", [issues[1], {**issues[0], "owner": "extension:Доработки"}]),
             ("find_exports", {}, "", lines),
             ("get_module_outline", {}, "outline", lines),
+            ("get_module_outline", {}, "orphan_methods", lines),
             ("get_module_outline", {}, "outline", [{"line": 1, "children": [{"line": 2, "methods": lines}]}]),
         ):  # fmt: skip
             back = (
@@ -1815,6 +1821,72 @@ class Files(unittest.TestCase):
         for tool, right in (("find_files", [*near]), ("find_by_type", paths(prices, sets))):
             a = Answer(tool, {"name": "Цены"}, "cf-live", json.dumps(right[::-1]))  # без индекса порядок задаёт диск
             self.assertEqual(narrow.find_files(a) if tool == "find_files" else narrow.TABLES[tool].order(a, a.v), [])
+
+    def test_rules_read_fields_that_exist(self) -> None:
+        """Правило с именем поля, которого в программе нет, всегда молчит."""
+        source = "".join(p.read_text("utf-8") for p in (HERE.parents[1] / "src").rglob("*.py"))
+        real = {x or y for x, y in re.findall(r"""["'](\w+)["']|\b(\w+) ?[=:]""", source)}
+        self.assertTrue("orphan_methods" in real and "methods_without_region" not in real)
+        self.assertEqual(names.FIELDS - real, set())
+        for name in ("checks", "effects", "flaws", "names", "narrow", "refs", "rows", "sweep", "whole"):
+            nodes = list(ast.walk(ast.parse((HERE / f"rlmmap/{name}.py").read_text("utf-8"))))
+            keys = [n.slice for n in nodes if isinstance(n, ast.Subscript)]
+            keys += [n.left for n in nodes if isinstance(n, ast.Compare)]
+            keys += [n.args[0] for n in nodes if isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "get"]
+            read = {str(n.value) for n in keys if isinstance(n, ast.Constant)}
+            read |= {x for n in nodes if isinstance(n, ast.Constant) and "_" in (x := str(n.value)).strip("_")}
+            self.assertEqual({x for x in read if re.fullmatch(r"[a-z]+(_[a-z]+)*", x)} - real, set(), name)
+
+    def test_row_about_another_object_is_noticed(self) -> None:
+        """Ответ об объекте, у которого строк мало или нет: рядом появилась верная строка о другом."""
+        cash = "Subsystems/Продажи/Subsystems/Розница/Subsystems/Касса.xml"
+        calls = [{"file": p, "caller_name": who, "line": n} for p, who, n in narrow.GRAPH["Пересчитать"]]
+        option, price = [{"name": "ВестиСклады"}], "ЦеныНоменклатуры"
+        for tool, args, key, good, alien in (
+            ("analyze_subsystem", {"name": "Касса"}, "subsystems", [{"file": cash}], {"file": "Subsystems/Продажи.xml"}),
+            ("extract_queries", {"path": effects.USES}, "", [{"procedure": "ОстаткиПоСкладу"}], {"procedure": "ОбработатьЗаказ"}),
+            ("find_functional_options", {"object_name": "Склады"}, "xml_options", option, option[0]),
+            ("find_functional_options", {"object_name": "Использование"}, "xml_options", [], option[0]),
+            ("find_register_writers", {"register_name": price}, "writers", [], {"document": "ЗаказПокупателя"}),
+            ("find_register_writers", {"register_name": price}, "declared_documents", [], "Черновик"),
+            ("find_callers_context", {"proc_name": "Пересчитать", "module_hint": "CommonModules/Цены"}, "callers", [], calls[0]),
+        ):  # fmt: skip
+            for got, ok in ((good, True), ([*good, alien], False), (good[1:], not good)):
+                with self.subTest(tool, args=args, got=got):
+                    v = {"writers": [], "declared_documents": [], key: got} if key else got
+                    self.assertEqual(narrow.narrow(Answer(tool, args, "cf", json.dumps(v)), {}) == [], ok)
+        asked = {"proc_name": "Пересчитать", "module_hint": "CommonModules/Цены"}
+        a = Answer("find_callers_context", asked, "cf", json.dumps({"callers": calls}))
+        self.assertEqual(narrow.narrow(a, {}), [], "подсказка стала понятной")
+        for line, ok in ((4, True), (12, False)):  # в строке 12 вызван другой метод
+            row = {"file": effects.ORDERS, "line": line}
+            asked = {"proc_name": "ОкруглитьСумму", "module_hint": "НетТакогоМодуля"}
+            self.assertEqual(narrow.narrow(Answer("find_callers", asked, "cf", json.dumps([row])), {}) == [], ok)
+
+        def lists(v: dict[str, Any]) -> list[list]:
+            """Все списки ответа, на любой глубине."""
+            near = [x for x in v.values() if isinstance(x, dict)]
+            return [x for x in v.values() if isinstance(x, list)] + [y for x in near for y in lists(x)]
+
+        moves = {"code_registers": [], "declared_registers": [], "modules_scanned": []}
+        flow = {"event_subscriptions": [], "related_scheduled_jobs": [], "print_forms": {"print_forms": []}}
+        flow |= {"based_on": {"can_create_from_here": [], "can_be_created_from": []}, "register_movements": moves}
+        draft = {
+            **moves,
+            "document": "Черновик",
+            "posting": "Deny",
+            "declared_registers": ["AccumulationRegister.ТоварыНаСкладах"],
+        }
+        for cid, tool, v in (
+            ("flow.empty", "analyze_document_flow", flow),
+            ("draft", "find_register_movements", draft),
+        ):
+            self.assertEqual(self.replay(whole, {("cf", tool): v}, **{tool: {}})[f"whole.{cid}"], "pass")
+            for n in range(len(lists(v))):
+                wrong = copy.deepcopy(v)
+                lists(wrong)[n].append("лишнее")
+                with self.subTest(cid, v=wrong):
+                    self.assertEqual(self.replay(whole, {("cf", tool): wrong}, **{tool: {}})[f"whole.{cid}"], "fail")
 
     def test_answers_for_edt_are_checked_row_by_row(self) -> None:
         file = "Catalogs/Контрагенты/Контрагенты.mdo"
@@ -1895,6 +1967,8 @@ class Files(unittest.TestCase):
         self.assertTrue(rows.odd({"matches": {effects.PRICES: [line, line]}}))
         for wrong in ([method, method], [{**method, "params": ["Валюта", "Валюта"]}]):
             self.assertTrue(rows.odd(wrong))
+        self.assertEqual(rows.odd({"items": [{"name": "а"}], "total": 1, "has_more": False}), [])
+        self.assertTrue(rows.odd({"items": [{"name": "а"}], "total": 0, "has_more": False}), "строк больше, чем всего")
         section = {"status": "ok", "summary": {}, "items": []}
         self.assertEqual(list(_profile({"sections": {"structure": section, "templates": {"rows": 0}}})), ["structure"])
         mode = next(e for e in checks.EFFECTS if (e.tool, e.param) == ("git_search", "mode"))
@@ -1930,6 +2004,8 @@ class Files(unittest.TestCase):
         self.assertEqual(
             {c["id"]: c["status"] for c in lab.checks}, {"names.find_path": "pass", "rows.find_path": "fail"}
         )
+        row = {"source_type": "method", "text": "Курс", "detail": {"name": "Курс"}}  # путь пропал
+        self.assertTrue(sweep.look(Answer("search", {"query": "Курс"}, "cf", json.dumps([row])), {})[1])
 
     def test_odd_signature_is_not_skipped(self) -> None:
         """Помощник или параметр из непонятной подписи выпал бы из проверок молча."""

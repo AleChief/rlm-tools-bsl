@@ -46,6 +46,9 @@ CASES = {
     "ref_lost": (1, [], "ref.Constant.ОсновнойСклад.все"),
     "usage_twice": (1, [], "usage.Catalog.Договоры"),
     "order": (1, [], "rows.find_module"),
+    "alien_row": (1, [], "rows.find_register_writers"),
+    "alien_flow": (1, [], "whole.flow.empty"),
+    "null": (1, [], "field.analyze_subsystem.subsystems[].name"),
     "noise": (1, [], "server.stdout"),
     "param_once": (0, [], "Нестабильно, в одном прогоне из двух  schema.rlm_start.effort"),
     "field_once": (0, [], "Нестабильно, в одном прогоне из двух  field.find_path._meta.visited_cap"),
@@ -64,9 +67,9 @@ CASES = {
     "bad_release": (4, ["--release", "0.0.1"], "Не удалось поставить"),
 }
 # что посредник портит и только ли в первом прогоне
-SPOILS = {"killed_once", "hung", "slow", "no_start", "edt_down", "http_once", "param", "helper_param", "enum", "tool", "helper", "type", "field", "empty", "wrong", "stranger", "owner", "extra", "filter_lost", "summary_lost", "ref_lost", "usage_twice", "order", "noise", "param_once", "field_once", "accepted", "enum_null", "list_new", "list_lost", "accepted_other"}
+SPOILS = {"killed_once", "hung", "slow", "no_start", "edt_down", "http_once", "param", "helper_param", "enum", "tool", "helper", "type", "field", "empty", "wrong", "stranger", "owner", "extra", "filter_lost", "summary_lost", "ref_lost", "usage_twice", "order", "alien_row", "alien_flow", "null", "noise", "param_once", "field_once", "accepted", "enum_null", "list_new", "list_lost", "accepted_other"}
 # помощники, чьи ответы он портит
-SPOILED = {"find_path", "find_exports", "find_enum_values", "search_objects", "search_methods", "find_exchange_plan_content", "find_attributes", "git_search", "grep_summary", "find_references_to_object", "find_code_usages", "find_module"}
+SPOILED = {"find_path", "find_exports", "find_enum_values", "search_objects", "search_methods", "find_exchange_plan_content", "find_attributes", "git_search", "grep_summary", "find_references_to_object", "find_code_usages", "find_module", "find_register_writers", "analyze_document_flow", "analyze_subsystem"}
 
 
 # ─────────────────────────── посредник ───────────────────────────
@@ -145,6 +148,16 @@ def spoil(name: str, method: str, helper: str, answer: dict) -> None:
             x["usages"][1] = {**x["usages"][0], "kind": x["usages"][1]["kind"]}
         if name == "order" and helper == "find_module" and isinstance(x, list):
             x.reverse()
+        if name == "alien_row" and helper == "find_register_writers" and x.get("register") == "ЦеныНоменклатуры":
+            x["writers"].append({"document": "ЗаказПокупателя", "source": "code", "file": "Documents/ЗаказПокупателя/Ext/ObjectModule.bsl"})
+            x["total_writers"] += 1
+        if name == "alien_flow" and helper == "analyze_document_flow" and x.get("document") == "Оплата":  # регистр другого документа
+            moves = x["register_movements"]
+            moves["declared_registers"].append("AccumulationRegister.ТоварыНаСкладах")
+            moves["declared_total"], moves["declared_by_kind"] = 1, {"AccumulationRegister": 1}
+        if name == "null" and helper == "analyze_subsystem":
+            for row in x.get("subsystems", []):
+                row["name"] = None
         v["stdout"] = json.dumps(x, ensure_ascii=False) + "\n"
     else:
         return

@@ -1,8 +1,8 @@
 """Ответ с отбором или с пределом: каждая строка, которая обязана в нём быть, и ни одной лишней.
 
 Строки посчитаны по файлам эталона под тем же отбором, что в вызове. Счётчики самого ответа здесь не помогают: вместе
-с потерянной строкой они уменьшаются. Порядок сверяется там, где его обещает docs/HELPERS.md: без обещания он бывает
-таким, каким файлы отдал диск.
+с потерянной строкой они уменьшаются. Порядок сверяется не везде, где его обещает docs/HELPERS.md: полный список
+помощников, у которых он сверяется, - в README. Без обещания он бывает таким, каким файлы отдал диск.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ from .rows import (
     line_of,
     owner,
 )
-from .whole import ORDER, OVERRIDE, PROFILE, _outer, _profile, same
+from .whole import OPTIONS, ORDER, OVERRIDE, PROFILE, _outer, _profile, same
 
 MAIN = {p: t for p, t in TEXTS.items() if p in FILES}
 
@@ -206,9 +206,10 @@ def _hinted(a: Answer, name: str) -> bool:
 
 def find_callers(a: Answer) -> list[str]:
     want, maybe = _callers(a, a.args["proc_name"])
-    if not _hinted(a, a.args["proc_name"]):
-        return []
     got = [(x["file"], x["line"]) for x in a.v]
+    if not _hinted(a, a.args["proc_name"]):  # каких вызовов не хватает, не сверить, но другого метода среди них нет
+        near = [(p, n) for p, _, n in want]
+        return odd_rows(Need(got, near, None, near))
     files = {p for p, _ in got}
     room = min(a.args.get("max_files", 20), len({x[0] for x in want}))
     out = odd_rows(Need(got, [(p, n) for p, _, n in want if p in files], None, [(p, n) for p, _, n in maybe]))
@@ -216,8 +217,9 @@ def find_callers(a: Answer) -> list[str]:
 
 
 def find_callers_context(a: Answer) -> list[str] | Need:
+    """С непонятной подсказкой список пуст или полон."""
     want, maybe = _callers(a, a.args["proc_name"])
-    if not _hinted(a, a.args["proc_name"]) or a.args.get("offset"):  # со смещением - beyond
+    if a.args.get("offset") or not _hinted(a, a.args["proc_name"]) and not a.v["callers"]:  # со смещением - beyond
         return []
     rows = [x for x in a.v["callers"] if x.get("call_kind", "call") in ("call", "background")]
     return Need([(x["file"], x["caller_name"], x["line"]) for x in rows], want, a.args.get("limit"), maybe)
@@ -451,11 +453,44 @@ def find_exports(a: Answer) -> list[str]:
 
 def get_module_outline(a: Answer) -> list[str]:
     """Области и методы идут так, как стоят в модуле."""
-    out, near = [], [{"children": a.v["outline"], "methods": a.v.get("methods_without_region")}]
+    out, near = [], [{"children": a.v["outline"], "methods": a.v.get("orphan_methods")}]
     for x in near:
         near += (inner := x.get("children") or [])
         out += _disorder(y["line"] for y in inner) + _disorder(y["line"] for y in x.get("methods") or [])
     return out
+
+
+# ─────────────────────────── объект и то, что с ним связано ─────────────────────────────
+
+
+def analyze_subsystem(a: Answer) -> Need:
+    """Подсистемы с таким именем. Состав каждой сверен в rows."""
+    near = [p for p in MAIN if re.search(r"(^|/)Subsystems/\w+\.xml$", p)]
+    return Need(
+        [x["file"] for x in a.v["subsystems"]],
+        [p for p in near if _asks(a, name=p.split("/")[-1].removesuffix(".xml"))],
+    )
+
+
+def extract_queries(a: Answer) -> Need:
+    """Методы модуля, в тексте которых есть запрос, - столько раз, сколько в них запросов."""
+    path, lines = a.args["path"], TEXTS[a.args["path"]].split("\n")
+    found = {x: "\n".join(lines[y["line"] - 1 : y["last"] + 1]).count('"ВЫБРАТЬ') for x, y in METHODS[path].items()}
+    return Need([x["procedure"] for x in a.v], [x for x, n in found.items() for _ in range(n)])
+
+
+def find_functional_options(a: Answer) -> Need:
+    want = [x[0] for x in OPTIONS if any(y.endswith("." + a.args["object_name"]) for y in x[3])]
+    return Need([x["name"] for x in a.v["xml_options"]], want, a.args.get("limit"))
+
+
+def find_register_writers(a: Answer) -> list[str]:
+    """Документы, которые пишут регистр в коде, и те, у которых он назван в движениях. Вторые идут по имени."""
+    name = a.args["register_name"]
+    code = ["ЗаказПокупателя"] * ((name, "code") in PROFILE["registers"][2])
+    said = [x for (k, x), o in MODEL.items() if k == "Documents" and f"Register.{name}<" in o.props]
+    out = odd_rows(Need([x["document"] for x in a.v["writers"]], code)) + _disorder(a.v["declared_documents"])
+    return out + odd_rows(Need(a.v["declared_documents"], said))
 
 
 # ─────────────────────────── ссылки ─────────────────────────────
@@ -586,11 +621,11 @@ RULES: dict[str, Callable[[Answer], Need | list[str]]] = {
         *(git_search, safe_grep, find_files, grep, grep_summary, grep_read, count_matches),
         *(find_callers, find_callers_context, find_call_hierarchy, find_references_to_object, find_code_usages),
         *(search, parse_form, find_custom_modifications, get_overrides, get_object_profile),
-        *(find_unresolved_calls, find_exports, get_module_outline),
+        *(find_unresolved_calls, find_exports, get_module_outline, analyze_subsystem, extract_queries),
+        *(find_functional_options, find_register_writers),
     )
 }
 RULES["find_ext_overrides"] = get_overrides
-RULES["find_register_writers"] = lambda a: _disorder(a.v["declared_documents"])  # идут по имени, состав сверен рядом
 
 
 def narrow(a: Answer, defaults: dict[str, int]) -> list[str]:

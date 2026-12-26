@@ -244,18 +244,18 @@ def _by_path(v: dict[str, Any], path: str) -> dict[str, bool]:
 
 
 def _by_name(v: dict[str, Any]) -> dict[str, bool]:
-    """Синоним, тип и код известны по имени."""
-    bad = {}
+    """Синоним, тип и код известны по имени. null вместо них - такая же ошибка, как чужое значение."""
+    bad, unread = {}, v.get("template_type", "") is None  # без индекса описание макета лежит в другом файле
     for a, b in (
         ("name", "synonym"),
         ("object_name", "synonym"),
         ("attr_name", "attr_synonym"),
         ("item_name", "item_synonym"),
     ):
-        if v.get(a) in SYNONYMS and v.get(b) is not None:
+        if v.get(a) in SYNONYMS and b in v and not (unread and v[b] is None):
             bad[b] = v[b] not in SYNONYMS[v[a]]
     for a, b, near in (("name", "type", "synonym"), ("attr_name", "attr_type", "attr_synonym")):
-        if v.get(a) in TYPES and near in v and v.get(b) is not None:
+        if v.get(a) in TYPES and near in v and b in v:
             bad[b] = _types(v[b]) not in TYPES[v[a]]
     for a, b in (("name", "code"), ("item_name", "item_code")):
         if v.get(a) in PREDEFINED and "is_folder" in v:
@@ -453,6 +453,7 @@ def _numbers(v: dict[str, Any], cut_top: bool) -> dict[str, bool]:
     rows = next((v[k] for k in LISTS if isinstance(v.get(k), list)), None)
     if rows is not None and isinstance(v.get("total"), int):
         rest, offset = v["total"] - len(rows), v.get("offset") or 0
+        bad["total"] = rest < 0
         for k, more in (("truncated", rest), ("has_more", rest - offset)):
             if k in v:
                 bad[k] = v[k] != (more > 0)
