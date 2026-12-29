@@ -16,6 +16,8 @@ jobs:
   # публичный релиз без пакета и с красным CI. Цепочка: quality -> release -> publish -> smoke.
   quality:
     runs-on: ${{ matrix.os }}
+    # Зависший прогон без предела держит раннер шесть часов.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
