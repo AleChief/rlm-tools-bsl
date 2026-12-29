@@ -3497,6 +3497,10 @@ def sandbox_diagnostics() -> dict:
     }
 
 
+# Сколько выход ждёт незаконченный прогрев. Обычно он занимает секунду-две после старта.
+_WARMUP_EXIT_WAIT_SECONDS = 10.0
+
+
 def _warmup_imports():
     """Pre-import heavy modules so first rlm_start is fast. Best-effort."""
     _t0 = time.monotonic()
@@ -3885,8 +3889,9 @@ def main():
             logger.warning("stdio hardening failed: %s: %s", type(exc).__name__, exc)
 
     _begin_sandbox_backend_lifecycle()
+    warmup = threading.Thread(target=_warmup_imports, name="rlm-warmup", daemon=True)
     try:
-        threading.Thread(target=_warmup_imports, daemon=True).start()
+        warmup.start()
         if run_stdio is not None:
             run_stdio()
         else:
@@ -3900,3 +3905,7 @@ def main():
                 stdio_restore()
             except Exception as exc:  # shutdown-путь: диагностика, но не новая ошибка
                 logger.warning("stdio hardening restore failed: %s: %s", type(exc).__name__, exc)
+        # Интерпретатор завершается, не дожидаясь daemon-потоков. Если прогрев в этот миг
+        # загружает библиотеки openai на C, процесс падает с SIGSEGV уже после своей работы.
+        if warmup.is_alive():
+            warmup.join(_WARMUP_EXIT_WAIT_SECONDS)
