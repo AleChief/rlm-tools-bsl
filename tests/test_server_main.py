@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from unittest.mock import patch
 
 import pytest
@@ -118,3 +120,28 @@ def test_main_tolerates_cleanup_exception(monkeypatch):
         server.main()
 
     assert run_called["ok"] is True
+
+
+def test_main_waits_for_warmup_before_exit(monkeypatch):
+    """Клиент отключился сразу после старта: выход во время импорта openai ронял процесс с SIGSEGV."""
+    from rlm_tools_bsl import server
+
+    started, finished = threading.Event(), threading.Event()
+
+    def _slow_warmup():
+        started.set()
+        time.sleep(0.3)
+        finished.set()
+
+    with (
+        patch.object(server, "_warmup_imports", _slow_warmup),
+        patch.object(server.mcp, "run", lambda *args, **kwargs: started.wait(5)),
+        patch("rlm_tools_bsl.cache.cleanup_stale_cache", return_value={"disabled": True, "roots": []}),
+        patch("rlm_tools_bsl._config.load_project_env", lambda: None),
+        patch.object(server, "_prepare_stdio_transport", lambda: (None, None)),
+        patch.object(server, "build_session_manager_from_env", lambda: server.session_manager),
+    ):
+        monkeypatch.setattr("sys.argv", ["rlm-tools-bsl"])
+        server.main()
+
+    assert finished.is_set()
