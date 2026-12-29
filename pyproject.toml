@@ -65,6 +65,9 @@ service = [
 
 [tool.pytest.ini_options]
 pythonpath = ["tests"]
+# Тест дольше пяти минут считается зависшим: pytest печатает стеки всех потоков и завершает прогон.
+faulthandler_timeout = 300
+faulthandler_exit_on_timeout = true
 markers = [
     "strategy_mode_slim: run test under RLM_STRATEGY_MODE=slim (default in tests is 'full')",
 ]

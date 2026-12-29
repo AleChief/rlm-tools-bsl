@@ -14,6 +14,8 @@ on:
 jobs:
   test:
     runs-on: ${{ matrix.os }}
+    # Зависший прогон без предела держит раннер шесть часов.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -58,6 +60,7 @@ jobs:
   # граница зависимости всплывает здесь, а не у пользователя.
   install-from-constraints:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@v7
