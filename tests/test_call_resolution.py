@@ -359,6 +359,36 @@ class TestGetCallersExact:
         finally:
             reader.close()
 
+    def test_name_in_another_case_gives_the_same_callers(self, tmp_path):
+        # 1С регистр имён не различает. Вызов через переменную ключа не получает и ищется
+        # по имени: COLLATE NOCASE кириллицу не складывает, и такая строка терялась.
+        files = {
+            "CommonModules/Цены/Ext/Module.bsl": "Процедура Пересчитать() Экспорт\nКонецПроцедуры\n",
+            "CommonModules/Остатки/Ext/Module.bsl": "Процедура Обновить() Экспорт\nКонецПроцедуры\n",
+            "CommonModules/Склад/Ext/Module.bsl": "Процедура Обновить() Экспорт\nКонецПроцедуры\n",
+            "CommonModules/Запуск/Ext/Module.bsl": (
+                "Процедура Прямо() Экспорт\n    Цены.Пересчитать();\n    Остатки.Обновить();\nКонецПроцедуры\n\n"
+                "Процедура ЧерезПеременную(Модуль) Экспорт\n    Модуль.Пересчитать();\n    Модуль.Обновить();\nКонецПроцедуры\n"
+            ),
+        }
+        _write_project(tmp_path, files)
+        reader = IndexReader(IndexBuilder().build(str(tmp_path), build_calls=True))
+        try:
+            # Пересчитать — точная цель, Обновить — объявлена в двух модулях, поиск по имени.
+            for name, hint, exact in (
+                ("Пересчитать", "", True),
+                ("Пересчитать", "Цены", True),
+                ("Обновить", "", False),
+            ):
+                expected = reader.get_callers(name, module_hint=hint)
+                assert expected["_meta"]["target_exact"] is exact
+                assert [c["caller_name"] for c in expected["callers"]] == ["Прямо", "ЧерезПеременную"]
+                for other in (name.lower(), name.upper()):
+                    assert reader.get_callers(other, module_hint=hint) == expected, (other, hint)
+            assert reader.get_callers("НЕТТАКОГО")["callers"] == []
+        finally:
+            reader.close()
+
     def test_unresolved_target_falls_back(self, built):
         db_path, _ = built
         reader = IndexReader(db_path)
