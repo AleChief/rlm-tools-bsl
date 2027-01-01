@@ -15076,6 +15076,10 @@ class IndexReader:
             except sqlite3.Error:
                 return None
 
+            # Имя в другом регистре: строки «по имени» ищутся через COLLATE NOCASE, а он складывает
+            # только латиницу, поэтому дальше идёт написание из объявления.
+            proc_name = self._declared_spelling(proc_name)
+
             # Indexed name-match clause (single source: _callee_match_clause →
             # _callee_short_expr). Replaces the old leading-wildcard
             # ``= ? OR LIKE '%.name'`` (full scan) — bare names hit
@@ -15282,6 +15286,20 @@ class IndexReader:
             if named_non_export:
                 named_meta["non_export_target"] = True
             return {"callers": callers, "_meta": named_meta}
+
+    def _declared_spelling(self, proc_name: str) -> str:
+        """Написание имени из ``methods``; не объявлено — имя как есть. Вызывается под ``self._lock``.
+
+        Верное написание стоит одного поиска по ``idx_meth_name``. Полный проход с ``py_lower`` платит
+        только промах с кириллицей — то же правило, что у ``get_definitions``."""
+        if proc_name.isascii() or "." in proc_name:
+            return proc_name
+        if self._conn.execute("SELECT 1 FROM methods WHERE name = ? COLLATE NOCASE LIMIT 1", (proc_name,)).fetchone():
+            return proc_name
+        row = self._conn.execute(
+            "SELECT name FROM methods WHERE py_lower(name) = py_lower(?) LIMIT 1", (proc_name,)
+        ).fetchone()
+        return row["name"] if row else proc_name
 
     def _is_non_export_target(self, exact_key: str, proc_name: str) -> bool:
         """v1.45.0 (Д5): цель точного режима — неэкспортная процедура (ни одно её объявление в модуле
